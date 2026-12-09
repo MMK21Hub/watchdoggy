@@ -44,7 +44,7 @@ class SafeHandler(logging.Handler):
         except Exception:  # noqa: BLE001, S110 - deliberately swallow sink failures
             pass
 
-    def setFormatter(self, fmt: logging.Formatter) -> None:
+    def setFormatter(self, fmt: logging.Formatter | None) -> None:
         super().setFormatter(fmt)
         self._wrapped.setFormatter(fmt)
 

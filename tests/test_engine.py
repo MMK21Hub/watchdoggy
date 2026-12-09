@@ -146,7 +146,6 @@ def test_takeover_blocked_on_config_mismatch(tmp_path):
     _record_peer_alive(node, fingerprint="mismatch-fingerprint")
     # Heartbeat is fresh now, so inbound class succeeds -> no quorum. Force it stale.
     node.heartbeats.last_inbound_monotonic = None
-    node.harnesses_fingerprint = "mismatch"
 
     for _ in range(6):
         node.engine.monitor_cycle()

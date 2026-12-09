@@ -6,6 +6,7 @@ from pathlib import Path
 from watchdoggy.clock import ManualClock
 from watchdoggy.cloudflare import CloudflareClient
 from watchdoggy.config import Config, Secrets, load_config
+from watchdoggy.daemon import Daemon
 from watchdoggy.engine import Engine
 from watchdoggy.ipdiscovery import IpDiscovery
 from watchdoggy.logging_utils import EventLog, configure_logging
@@ -60,7 +61,7 @@ class NodeHarness:
     caddy: FakeCaddy
     internet: FakeInternet
     local_checker: LocalChecker
-    daemon: object = None  # set after engine construction
+    daemon: Daemon
 
 
 def build_node(
@@ -178,8 +179,6 @@ def build_node(
         sleep=lambda _s: None,
     )
     engine.startup()
-    from watchdoggy.daemon import Daemon
-
     daemon = Daemon(engine, clock, log=log)
     return NodeHarness(
         config=config,

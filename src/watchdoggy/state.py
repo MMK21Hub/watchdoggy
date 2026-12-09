@@ -360,12 +360,13 @@ class StateStore:
         )
 
     def _write(self, state: StoredState) -> None:
-        if self._conn is None:
+        conn = self._conn
+        if conn is None:
             raise StateError("no database connection")
         try:
-            with self._conn:
-                self._conn.execute("BEGIN IMMEDIATE")
-                self._conn.execute(
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
                     """
                     INSERT INTO state (id, schema_version, node_id, role, transition_json,
                                        ipv4, ipv6, ip_observed_at, config_fingerprint,
@@ -398,10 +399,10 @@ class StateStore:
                         state.updated_at or utc_iso(),
                     ),
                 )
-                self._conn.execute("COMMIT")
+                conn.execute("COMMIT")
         except sqlite3.Error:
             try:
-                self._conn.execute("ROLLBACK")
+                conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
             raise

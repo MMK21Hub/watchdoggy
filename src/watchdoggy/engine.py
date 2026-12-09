@@ -30,6 +30,19 @@ class GuardResult:
     local: LocalCheckResult | None = None
     observation: IpObservation | None = None
 
+    def require_observation(self) -> IpObservation:
+        """Return the validated IP observation, or raise if the guard lied.
+
+        A passing guard must always carry a complete dual-stack observation;
+        reaching here without one is a programming error, so fail loudly rather
+        than dereferencing ``None``.
+        """
+        if self.observation is None:
+            raise RuntimeError(
+                "internal error: a passing preflight guard must carry an IP observation"
+            )
+        return self.observation
+
 
 @dataclass
 class ActionResult:
@@ -348,9 +361,10 @@ class Engine:
             self.monitor.reset_window()
             return ActionResult(False, "takeover abandoned: remote check recovered")
 
+        observation = guard.require_observation()
         return self._begin_takeover(
-            ipv4=guard.observation.ipv4,
-            ipv6=guard.observation.ipv6,
+            ipv4=observation.ipv4,
+            ipv6=observation.ipv6,
             reason=f"auto:{decision.reason}",
             forced=False,
         )
@@ -476,14 +490,14 @@ class Engine:
         guard = self.preflight()
         if not guard.ok:
             return ActionResult(False, f"bootstrap blocked: {guard.reason}")
-        self._record_observation(guard.observation)
-        result = self._begin_takeover(
-            ipv4=guard.observation.ipv4,
-            ipv6=guard.observation.ipv6,
+        observation = guard.require_observation()
+        self._record_observation(observation)
+        return self._begin_takeover(
+            ipv4=observation.ipv4,
+            ipv6=observation.ipv6,
             reason="manual:bootstrap",
             forced=False,
         )
-        return result
 
     def takeover(
         self,
@@ -522,10 +536,11 @@ class Engine:
                     False, f"peer demotion failed: {demote.message}; use --force if the peer is unreachable"
                 )
 
-        self._record_observation(guard.observation)
+        observation = guard.require_observation()
+        self._record_observation(observation)
         return self._begin_takeover(
-            ipv4=guard.observation.ipv4,
-            ipv6=guard.observation.ipv6,
+            ipv4=observation.ipv4,
+            ipv6=observation.ipv6,
             reason=reason + (":forced" if force else ""),
             forced=force,
         )
@@ -584,6 +599,12 @@ class Engine:
             self._set_role(Role.CONFLICT, reason="dual-primary:dns-unreadable")
             return
         peer_hb = self.heartbeats.view.heartbeat
+        if peer_hb is None:
+            # We only got here from a peer heartbeat, so a missing one means the
+            # peer's stated addresses cannot be trusted for reconciliation.
+            self.log.error("dual_primary_no_peer_heartbeat")
+            self._set_role(Role.CONFLICT, reason="dual-primary:no-peer-heartbeat")
+            return
         peer_addrs = {(peer_hb.ipv4 or "").lower(), (peer_hb.ipv6 or "").lower()}
         local_state = self.state
         local_addrs = {(local_state.ipv4 or "").lower(), (local_state.ipv6 or "").lower()}
