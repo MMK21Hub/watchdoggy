@@ -161,7 +161,7 @@ class RemoteMonitor:
                     self._hb.view.last_error = ""
                     outbound_ok = True
                     outbound_detail = f"role={heartbeat.role}"
-        except (PeerAuthError, ValueError) as exc:
+        except (PeerAuthError, ValueError, TypeError) as exc:
             outbound_detail = str(exc)
             self._hb.view.last_error = outbound_detail
         samples.append(CheckSample(CheckClass.OUTBOUND_HEARTBEAT, outbound_ok, now, outbound_detail))

@@ -28,12 +28,12 @@ class SystemProber:
             return False
         try:
             if platform.system() == "Windows":
-                args = ["ping", "-n", "1", "-w", str(int(timeout * 1000)), str(addr)]
+                args = ["ping", "-n", "1", "-w", str(round(timeout * 1000)), str(addr)]
             elif addr.version == 6:
-                args = ["ping", "-6", "-c", "1", "-W", str(max(1, int(round(timeout)))), str(addr)]
+                args = ["ping", "-6", "-c", "1", "-W", str(max(1, round(timeout))), str(addr)]
             else:
-                args = ["ping", "-c", "1", "-W", str(max(1, int(round(timeout)))), str(addr)]
-            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                args = ["ping", "-c", "1", "-W", str(max(1, round(timeout))), str(addr)]
+            completed = subprocess.run(
                 args,
                 capture_output=True,
                 timeout=max(1.0, timeout + 2.0),

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import threading
 import urllib.error
 import urllib.request
 
@@ -75,7 +74,7 @@ def _client(port: int, clock, *, secret: str = SECRET) -> PeerClient:
 
 
 def test_heartbeat_roundtrip(peer_server):
-    peer, server, clock = peer_server
+    _peer, server, clock = peer_server
     client = _client(server.port, clock)
     hb = client.fetch_heartbeat()
     assert hb.node_id == "lboro"
@@ -109,14 +108,13 @@ def test_demote_control_roundtrip(peer_server):
 
 
 def test_wrong_secret_rejected(peer_server):
-    peer, server, clock = peer_server
+    _peer, server, clock = peer_server
     client = _client(server.port, clock, secret="wrong-secret-wrong-secret")
     with pytest.raises(PeerAuthError):
         client.fetch_heartbeat()
 
 
 def test_replayed_nonce_rejected():
-    from watchdoggy.peer import canonical_request
 
     clock = ManualClock()
     cache = ReplayCache(max_skew_seconds=300)
@@ -129,8 +127,9 @@ def test_replayed_nonce_rejected():
 def test_stale_timestamp_rejected():
     clock = ManualClock()
     cache = ReplayCache(max_skew_seconds=10)
-    from watchdoggy.clock import utc_iso
     from datetime import timedelta
+
+    from watchdoggy.clock import utc_iso
 
     old = utc_iso(clock.utcnow() - timedelta(seconds=1000))
     with pytest.raises(PeerAuthError, match="skew"):
@@ -138,7 +137,7 @@ def test_stale_timestamp_rejected():
 
 
 def test_unsigned_request_rejected(peer_server):
-    peer, server, clock = peer_server
+    _peer, server, _clock = peer_server
     req = urllib.request.Request(f"http://127.0.0.1:{server.port}/v1/heartbeat", method="GET")
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(req, timeout=2)
@@ -146,7 +145,7 @@ def test_unsigned_request_rejected(peer_server):
 
 
 def test_malformed_heartbeat_body_rejected(peer_server):
-    peer, server, clock = peer_server
+    _peer, server, clock = peer_server
     body = json.dumps({"node_id": "surrey"}).encode()
     ts = clock.utcnow().isoformat()
     n = make_nonce()
@@ -169,7 +168,7 @@ def test_malformed_heartbeat_body_rejected(peer_server):
 
 
 def test_unknown_route_404(peer_server):
-    peer, server, clock = peer_server
+    _peer, server, clock = peer_server
     with pytest.raises(urllib.error.HTTPError) as exc:
         _raw_get(server.port, "/v1/nope", clock)
     assert exc.value.code == 404

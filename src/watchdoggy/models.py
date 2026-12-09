@@ -115,9 +115,9 @@ class PeerHeartbeat:
         }
 
     @staticmethod
-    def from_mapping(data: Any) -> "PeerHeartbeat":
+    def from_mapping(data: Any) -> PeerHeartbeat:
         if not isinstance(data, dict):
-            raise ValueError("heartbeat payload must be an object")
+            raise TypeError("heartbeat payload must be an object")
         try:
             return PeerHeartbeat(
                 node_id=str(data["node_id"]),

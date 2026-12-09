@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import http.client
 import json
-import socket
 import ssl
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol
+from typing import Any, Protocol
 
 
 class HttpError(Exception):
@@ -47,7 +47,7 @@ class HttpClient(Protocol):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Surface 3xx responses instead of following them."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401,ANN001
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -89,11 +89,11 @@ class UrllibHttpClient:
             raw = b""
             try:
                 raw = exc.read()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - body best-effort on HTTP errors
                 pass
             headers_map = {k.lower(): v for k, v in (exc.headers or {}).items()}
             return HttpResponse(status=exc.code, body=raw, headers=headers_map)
-        except (urllib.error.URLError, socket.timeout, TimeoutError, ssl.SSLError, http.client.HTTPException, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, http.client.HTTPException, OSError) as exc:
             raise HttpError(f"{type(exc).__name__}: {exc}") from exc
 
 

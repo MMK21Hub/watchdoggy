@@ -5,7 +5,6 @@ from pathlib import Path
 
 from watchdoggy.clock import ManualClock
 from watchdoggy.config import Config, Secrets, load_config
-from watchdoggy.models import CheckClass
 
 PEER_SECRET = "0123456789abcdef0123456789abcdef"
 CF_TOKEN = "cf-test-token-abcdef"
@@ -17,7 +16,10 @@ def write_config(
     node_id: str = "surrey",
     peer_id: str = "lboro",
     db_path: Path | None = None,
-    records: list[dict] | None = None,
+    domains: list[str] | None = None,
+    a: bool = True,
+    aaaa: bool = True,
+    proxied: bool = False,
     failure_window: float = 180.0,
     interval: float = 30.0,
     inbound_timeout: float = 60.0,
@@ -29,14 +31,8 @@ def write_config(
     extra: str = "",
 ) -> tuple[Path, Path]:
     db_path = db_path or (tmp_path / "state.db")
-    records = records or [
-        {"zone": "example.com", "name": "www.example.com", "type": "A", "proxied": False},
-        {"zone": "example.com", "name": "www.example.com", "type": "AAAA", "proxied": False},
-    ]
-    record_lines = "\n".join(
-        f'    - {{zone: "{r["zone"]}", name: "{r["name"]}", type: {r["type"]}, proxied: {str(r.get("proxied", False)).lower()}}}'
-        for r in records
-    )
+    domains = domains or ["www.example.com"]
+    domain_lines = "\n".join(f'    - "{d}"' for d in domains)
     v4 = ", ".join(f'"{u}"' for u in ipv4_services)
     v6 = ", ".join(f'"{u}"' for u in ipv6_services)
     document = textwrap.dedent(
@@ -52,14 +48,18 @@ def write_config(
           base_url: {peer_base_url}
           heartbeat_interval_seconds: 10
           request_timeout_seconds: 1
+        ddns:
+          domains:
+        DOMAIN_LINES_PLACEHOLDER
+          a: {str(a).lower()}
+          aaaa: {str(aaaa).lower()}
         cloudflare:
           token_env: CF_API_TOKEN
-          zone_id: zone123
+          zone_id: example.com
           ttl_seconds: 60
+          proxied: {str(proxied).lower()}
           api_base_url: {cf_api}
           max_attempts: 3
-          records:
-        RECORD_LINES_PLACEHOLDER
         monitoring:
           interval_seconds: {interval}
           failure_window_seconds: {failure_window}
@@ -86,7 +86,7 @@ def write_config(
         {extra}
         """
     )
-    document = document.replace("RECORD_LINES_PLACEHOLDER", record_lines)
+    document = document.replace("DOMAIN_LINES_PLACEHOLDER", domain_lines)
     config_path = tmp_path / f"{node_id}.yaml"
     config_path.write_text(document, encoding="utf-8")
     secrets_path = tmp_path / f"{node_id}.secrets.yaml"
@@ -98,7 +98,6 @@ def write_config(
 
 def load(tmp_path: Path, **kwargs) -> tuple[Config, Secrets]:
     config_path, secrets_path = write_config(tmp_path, **kwargs)
-    import os
 
     environ = {"CF_API_TOKEN": CF_TOKEN}
     return load_config(config_path, secrets_path=secrets_path, environ=environ)

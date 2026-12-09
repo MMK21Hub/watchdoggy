@@ -35,9 +35,7 @@ def is_usable_public_address(value: str, family: int) -> bool:
         or addr.is_reserved
     ):
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return False
-    return True
+    return not (isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None)
 
 
 class IpDiscovery:

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from .clock import Clock, utc_iso
 from .cloudflare import CloudflareClient, CloudflareError, RecordChange
@@ -273,7 +274,7 @@ class Engine:
     def send_heartbeat(self) -> None:
         try:
             self.peer.send_heartbeat(self.local_heartbeat())
-        except (PeerAuthError, ValueError) as exc:
+        except (PeerAuthError, ValueError, TypeError) as exc:
             self.log.warning("outbound_heartbeat_failed", error=str(exc))
 
     def on_peer_heartbeat(self, heartbeat: PeerHeartbeat) -> None:
@@ -549,7 +550,7 @@ class Engine:
     def _request_peer_demote(self) -> ActionResult:
         try:
             ack = self.peer.request_demote("takeover")
-        except (PeerAuthError, ValueError) as exc:
+        except (PeerAuthError, ValueError, TypeError) as exc:
             return ActionResult(False, str(exc))
         role = ack.get("role")
         if role not in ("STANDBY", "DEGRADED", "UNINITIALISED"):

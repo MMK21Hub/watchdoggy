@@ -5,7 +5,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from .clock import utc_iso
 from .models import Role
@@ -39,7 +39,7 @@ class TransferProgress:
         }
 
     @staticmethod
-    def from_json(data: Any) -> "TransferProgress":
+    def from_json(data: Any) -> TransferProgress:
         if not isinstance(data, dict):
             return TransferProgress()
         try:
@@ -75,7 +75,7 @@ class StoredState:
     last_check_json: str = ""
     updated_at: str | None = None
 
-    def copy(self) -> "StoredState":
+    def copy(self) -> StoredState:
         return StoredState(
             node_id=self.node_id,
             role=self.role,
@@ -406,7 +406,7 @@ class StateStore:
                 pass
             raise
 
-    def __enter__(self) -> "StateStore":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

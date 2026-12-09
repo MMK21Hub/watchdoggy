@@ -29,10 +29,10 @@ class SharedWorld:
     """Shared fake upstreams for both nodes."""
 
     def __init__(self) -> None:
-        self.cloudflare = FakeCloudflare(zone_id="zone123")
+        self.cloudflare = FakeCloudflare(zone_id="example.com")
         self.cloudflare.add_record("r-a", "www.example.com", "A", "8.8.8.8")
         self.cloudflare.add_record("r-aaaa", "www.example.com", "AAAA", "2606:4700::1")
-        self.probers: dict[str, FakeProber] = {}
+        self.probers: dict[str, ClusterProber] = {}
         self.down: set[str] = set()
 
     def http_for(self, node_id: str) -> RoutingHttpClient:
@@ -264,6 +264,6 @@ def build_cluster(
         failure_window=failure_window, interval=interval, inbound_timeout=inbound_timeout,
         api_port=0,
     )
-    surrey.engine.peer._base_url = f"http://127.0.0.1:{lboro.port}"  # noqa: SLF001
-    lboro.engine.peer._base_url = f"http://127.0.0.1:{surrey.port}"  # noqa: SLF001
+    surrey.engine.peer._base_url = f"http://127.0.0.1:{lboro.port}"
+    lboro.engine.peer._base_url = f"http://127.0.0.1:{surrey.port}"
     return Cluster(clock=clock, world=world, nodes={"surrey": surrey, "lboro": lboro})

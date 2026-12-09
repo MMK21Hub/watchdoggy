@@ -4,9 +4,10 @@ import hashlib
 import hmac
 import json
 import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Mapping
+from typing import Any, Self
 from urllib.parse import urlsplit
 
 from .clock import Clock, parse_utc
@@ -154,17 +155,17 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "watchdoggy-peer/0.1"
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
     @property
     def state(self) -> PeerServerState:
         return self.server.state  # type: ignore[attr-defined]
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib API
+    def do_GET(self) -> None:
         self._dispatch("GET")
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib API
+    def do_POST(self) -> None:
         self._dispatch("POST")
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
@@ -220,7 +221,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             self._route(method, path, body)
-        except (PeerAuthError, json.JSONDecodeError, ValueError) as exc:
+        except (PeerAuthError, json.JSONDecodeError, ValueError, TypeError) as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - never crash the handler thread
             self.state.log.error("peer_handler_error", path=path, error=str(exc))
@@ -273,7 +274,7 @@ class PeerServer:
             self._thread.join(timeout=5)
             self._thread = None
 
-    def __enter__(self) -> "PeerServer":
+    def __enter__(self) -> Self:
         self.start()
         return self
 

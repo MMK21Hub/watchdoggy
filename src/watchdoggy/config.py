@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -19,7 +20,6 @@ SENSITIVE_KEYS = {"cloudflare_token", "peer_shared_secret"}
 
 @dataclass(frozen=True)
 class RecordSpec:
-    zone: str
     name: str
     type: str
     proxied: bool = False
@@ -27,14 +27,41 @@ class RecordSpec:
     def __post_init__(self) -> None:
         if self.type not in ("A", "AAAA"):
             raise ConfigError(f"record {self.name} has unsupported type {self.type!r}")
-        if not self.zone or not self.name:
-            raise ConfigError("record requires zone and name")
-        if self.name != self.zone and not self.name.endswith("." + self.zone):
-            raise ConfigError(f"record {self.name} is not inside zone {self.zone}")
+        if not self.name:
+            raise ConfigError("record requires a name")
+        if "*" in self.name:
+            raise ConfigError(f"record {self.name}: wildcards are not supported")
 
     @property
     def key(self) -> str:
         return f"{self.name}/{self.type}"
+
+
+@dataclass(frozen=True)
+class DdnsConfig:
+    """Operator-facing DDNS inputs: a plain list of domains in the single zone.
+
+    Every domain gets an A and/or AAAA record (both enabled by default). The
+    records are derived and handed to CloudflareConfig; all global options live
+    under ``cloudflare`` (e.g. ``proxied``).
+    """
+
+    domains: tuple[str, ...] = ()
+    a: bool = True
+    aaaa: bool = True
+
+    def build_records(self, *, proxied: bool) -> tuple[RecordSpec, ...]:
+        if not self.domains:
+            raise ConfigError("ddns.domains must be a non-empty list")
+        if not self.a and not self.aaaa:
+            raise ConfigError("ddns: at least one of a/aaaa must be enabled")
+        records: list[RecordSpec] = []
+        for domain in self.domains:
+            if self.a:
+                records.append(RecordSpec(name=domain, type="A", proxied=proxied))
+            if self.aaaa:
+                records.append(RecordSpec(name=domain, type="AAAA", proxied=proxied))
+        return tuple(records)
 
 
 @dataclass(frozen=True)
@@ -43,12 +70,9 @@ class CloudflareConfig:
     zone_id: str
     records: tuple[RecordSpec, ...]
     ttl_seconds: int = 60
+    proxied: bool = False
     api_base_url: str = "https://api.cloudflare.com/client/v4"
     max_attempts: int = 8
-
-    def records_for(self, family: int) -> tuple[RecordSpec, ...]:
-        wanted = "A" if family == 4 else "AAAA"
-        return tuple(r for r in self.records if r.type == wanted)
 
 
 @dataclass(frozen=True)
@@ -105,6 +129,7 @@ class Config:
     site: str
     api: ApiConfig
     peer: PeerConfig
+    ddns: DdnsConfig
     cloudflare: CloudflareConfig
     monitoring: MonitoringConfig
     ip_discovery: IpDiscoveryConfig
@@ -119,11 +144,10 @@ class Config:
         echo service URLs) are deliberately excluded.
         """
         canonical = {
-            "version": 1,
+            "version": 2,
             "records": sorted(
                 [
                     {
-                        "zone": r.zone,
                         "name": r.name.lower(),
                         "type": r.type,
                         "proxied": bool(r.proxied),
@@ -132,6 +156,11 @@ class Config:
                 ],
                 key=lambda item: (item["name"], item["type"]),
             ),
+            "ddns": {
+                "domains": sorted(d.lower() for d in self.ddns.domains),
+                "a": self.ddns.a,
+                "aaaa": self.ddns.aaaa,
+            },
             "ttl_seconds": self.cloudflare.ttl_seconds,
             "health": {
                 "url": self.monitoring.health_url,
@@ -234,30 +263,33 @@ def load_config(
     if peer.node_id == node_id:
         raise ConfigError("peer.node_id must differ from node.id")
 
+    ddns_doc = _section(doc, "ddns")
+    domains_raw = ddns_doc.get("domains") or []
+    domains: list[str] = []
+    for index, item in enumerate(domains_raw if isinstance(domains_raw, list) else []):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"ddns.domains[{index}] must be a non-empty string")
+        domains.append(item.strip().strip(".").lower())
+    if not isinstance(domains_raw, list) or not domains:
+        raise ConfigError("ddns.domains must be a non-empty list of domain names")
+    if len(set(domains)) != len(domains):
+        raise ConfigError("ddns.domains contains duplicate entries")
+    ddns = DdnsConfig(
+        domains=tuple(domains),
+        a=bool(ddns_doc.get("a", True)),
+        aaaa=bool(ddns_doc.get("aaaa", True)),
+    )
+
     cf_doc = _section(doc, "cloudflare")
-    records_raw = cf_doc.get("records") or []
-    if not isinstance(records_raw, list) or not records_raw:
-        raise ConfigError("cloudflare.records must be a non-empty list")
-    records = []
-    seen: set[tuple[str, str]] = set()
-    for index, item in enumerate(records_raw):
-        if not isinstance(item, Mapping):
-            raise ConfigError(f"cloudflare.records[{index}] must be a mapping")
-        spec = RecordSpec(
-            zone=str(_require(item, "zone", f"records[{index}]")).strip().strip("."),
-            name=str(_require(item, "name", f"records[{index}]")).strip().strip("."),
-            type=str(item.get("type", "A")).upper(),
-            proxied=bool(item.get("proxied", False)),
-        )
-        if (spec.name, spec.type) in seen:
-            raise ConfigError(f"duplicate managed record {spec.name} {spec.type}")
-        seen.add((spec.name, spec.type))
-        records.append(spec)
+    zone_id = str(_require(cf_doc, "zone_id", "cloudflare")).strip()
+    proxied = bool(cf_doc.get("proxied", False))
+    records = ddns.build_records(proxied=proxied)
     cloudflare = CloudflareConfig(
         token_env=str(cf_doc.get("token_env", "CF_API_TOKEN")),
-        zone_id=str(_require(cf_doc, "zone_id", "cloudflare")).strip(),
-        records=tuple(records),
+        zone_id=zone_id,
+        records=records,
         ttl_seconds=int(cf_doc.get("ttl_seconds", 60)),
+        proxied=proxied,
         api_base_url=str(cf_doc.get("api_base_url", "https://api.cloudflare.com/client/v4")).rstrip("/"),
         max_attempts=int(cf_doc.get("max_attempts", 8)),
     )
@@ -317,6 +349,7 @@ def load_config(
         site=site,
         api=api,
         peer=peer,
+        ddns=ddns,
         cloudflare=cloudflare,
         monitoring=monitoring,
         ip_discovery=ip_discovery,

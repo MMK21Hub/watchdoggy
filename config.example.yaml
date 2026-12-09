@@ -1,7 +1,7 @@
 # Watchdoggy configuration (YAML).
 #
 # One file per site. Keep everything except site-specific endpoints/credentials
-# identical between sites: the common-config fingerprint covers managed records,
+# identical between sites: the common-config fingerprint covers managed domains,
 # health policy, timing and failover behaviour.
 #
 # Secrets do NOT belong in this file. Supply the Cloudflare token via the env
@@ -25,15 +25,25 @@ peer:
   request_timeout_seconds: 5
   max_clock_skew_seconds: 120
 
+# Add a domain by adding one line. Each domain gets an A and/or AAAA record
+# (both enabled by default). All managed domains live in the single zone below.
+ddns:
+  domains:
+    - ingress.example.com
+    - www.example.com
+    # - another.example.com
+  a: true
+  aaaa: true
+
+# Global DNS record options. Cloudflare zone/token and TTL live here; `proxied`
+# defaults to false (DNS-only, so the health URL reaches Caddy directly).
 cloudflare:
   token_env: CF_API_TOKEN      # env var holding the zone-scoped DNS token
   zone_id: 0123456789abcdef0123456789abcdef
   ttl_seconds: 60
+  proxied: false
   max_attempts: 8
   # api_base_url: https://api.cloudflare.com/client/v4   # override for testing
-  records:                     # every managed record, at BOTH sites
-    - {zone: example.com, name: ingress.example.com, type: A, proxied: false}
-    - {zone: example.com, name: ingress.example.com, type: AAAA, proxied: false}
 
 monitoring:
   interval_seconds: 30

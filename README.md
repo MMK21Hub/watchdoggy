@@ -62,8 +62,24 @@ cp config.example.yaml /etc/watchdoggy/config.yaml
 install -m 600 secrets.example.yaml /etc/watchdoggy/secrets.yaml   # optional
 ```
 
+Adding a domain is one line under `ddns.domains`:
+
+```yaml
+ddns:
+  domains:
+    - ingress.example.com
+    - www.example.com
+cloudflare:
+  zone_id: <zone id>    # every domain above is in this one zone
+  proxied: false        # global default for all records
+```
+
+Each domain gets an `A` and `AAAA` record by default; set `ddns.a: false` or
+`ddns.aaaa: false` to skip a family. TTL, proxied status and the zone are global
+under `cloudflare`.
+
 Keep everything except site-specific endpoints and credentials identical on
-both nodes. The **common-config fingerprint** covers managed records, health
+both nodes. The **common-config fingerprint** covers managed domains, health
 policy, timing, and failover behaviour; it deliberately excludes credentials,
 the peer URL, the local Caddy URL, and echo service URLs. A fingerprint mismatch
 blocks automatic takeover, and manual takeover requires `--acknowledge-fingerprint`

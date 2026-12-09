@@ -22,11 +22,11 @@ node:
 peer:
   node_id: lboro
   base_url: http://peer
+ddns:
+  domains:
+    - www.example.com
 cloudflare:
-  zone_id: z1
-  records:
-    - {zone: example.com, name: www.example.com, type: A}
-    - {zone: example.com, name: www.example.com, type: AAAA}
+  zone_id: example.com
 monitoring:
   health_url: https://h.example.com/
 ip_discovery:
@@ -48,22 +48,63 @@ def test_loads_and_fingerprint_stable(tmp_path):
     assert load_config(p2, secrets_path=s2, environ={})[0].common_fingerprint() == c.common_fingerprint()
 
 
-def test_fingerprint_changes_with_records(tmp_path):
+def test_domains_derive_both_records_by_default(tmp_path):
+    p, s = _write(tmp_path, BASE)
+    c, _ = load_config(p, secrets_path=s, environ={})
+    assert c.ddns.domains == ("www.example.com",)
+    assert c.ddns.a is True and c.ddns.aaaa is True
+    assert {(r.name, r.type) for r in c.cloudflare.records} == {
+        ("www.example.com", "A"),
+        ("www.example.com", "AAAA"),
+    }
+    assert all(r.proxied is False for r in c.cloudflare.records)
+
+
+def test_disable_ipv6(tmp_path):
+    p, s = _write(tmp_path, BASE.replace("  domains:", "  aaaa: false\n  domains:"))
+    c, _ = load_config(p, secrets_path=s, environ={})
+    assert [(r.name, r.type) for r in c.cloudflare.records] == [("www.example.com", "A")]
+
+
+def test_disable_ipv4(tmp_path):
+    p, s = _write(tmp_path, BASE.replace("  domains:", "  a: false\n  domains:"))
+    c, _ = load_config(p, secrets_path=s, environ={})
+    assert [(r.name, r.type) for r in c.cloudflare.records] == [("www.example.com", "AAAA")]
+
+
+def test_both_families_disabled_rejected(tmp_path):
+    both_off = BASE.replace("  domains:", "  a: false\n  aaaa: false\n  domains:")
+    p, s = _write(tmp_path, both_off)
+    with pytest.raises(ConfigError, match="at least one"):
+        load_config(p, secrets_path=s, environ={})
+
+
+def test_proxied_global_flag(tmp_path):
+    p, s = _write(tmp_path, BASE.replace("  zone_id: example.com", "  zone_id: example.com\n  proxied: true"))
+    c, _ = load_config(p, secrets_path=s, environ={})
+    assert all(r.proxied is True for r in c.cloudflare.records)
+
+
+def test_fingerprint_changes_with_domains(tmp_path):
     p, s = _write(tmp_path, BASE)
     c1, _ = load_config(p, secrets_path=s, environ={})
-    changed = BASE.replace("type: A}", "type: A, proxied: true}")
+    changed = BASE.replace("    - www.example.com", "    - www.example.com\n    - api.example.com")
     p2, s2 = _write(tmp_path, changed)
     c2, _ = load_config(p2, secrets_path=s2, environ={})
     assert c1.common_fingerprint() != c2.common_fingerprint()
 
 
-def test_duplicate_records_rejected(tmp_path):
-    dup = BASE.replace(
-        "    - {zone: example.com, name: www.example.com, type: AAAA}",
-        "    - {zone: example.com, name: www.example.com, type: A}",
-    )
+def test_duplicate_domains_rejected(tmp_path):
+    dup = BASE.replace("    - www.example.com", "    - www.example.com\n    - www.example.com")
     p, s = _write(tmp_path, dup)
     with pytest.raises(ConfigError, match="duplicate"):
+        load_config(p, secrets_path=s, environ={})
+
+
+def test_empty_domains_rejected(tmp_path):
+    empty = BASE.replace("  domains:\n    - www.example.com", "  domains: []")
+    p, s = _write(tmp_path, empty)
+    with pytest.raises(ConfigError, match="non-empty"):
         load_config(p, secrets_path=s, environ={})
 
 
@@ -86,8 +127,8 @@ def test_env_overrides_secret(tmp_path):
     assert sec.cloudflare_token == "from-env"
 
 
-def test_record_outside_zone_rejected(tmp_path):
-    bad = BASE.replace("name: www.example.com, type: A}", "name: www.other.com, type: A}")
+def test_wildcard_domain_rejected(tmp_path):
+    bad = BASE.replace("    - www.example.com", "    - '*.example.com'")
     p, s = _write(tmp_path, bad)
-    with pytest.raises(ConfigError, match="not inside zone"):
+    with pytest.raises(ConfigError, match="wildcard"):
         load_config(p, secrets_path=s, environ={})

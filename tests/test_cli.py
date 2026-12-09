@@ -23,6 +23,7 @@ def test_cli_status_and_preflight_exit_codes(tmp_path):
         text=True,
         env=_env(),
         timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
@@ -37,6 +38,7 @@ def test_cli_missing_config_is_usage_error(tmp_path):
         text=True,
         env=_env(),
         timeout=30,
+        check=False,
     )
     assert result.returncode == 2
     assert "configuration error" in result.stderr
@@ -48,6 +50,7 @@ def test_cli_help_lists_commands():
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert result.returncode == 0
     for command in ("status", "preflight", "bootstrap", "takeover", "failback", "run"):

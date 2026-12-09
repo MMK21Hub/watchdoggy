@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from watchdoggy.http import HttpResponse
@@ -89,7 +90,7 @@ class RoutingHttpClient:
 class FakeCloudflare:
     """In-memory Cloudflare DNS API v4 subset with record storage."""
 
-    def __init__(self, zone_id: str = "zone123") -> None:
+    def __init__(self, zone_id: str = "example.com") -> None:
         self.zone_id = zone_id
         self.records: dict[str, dict[str, Any]] = {}
         self.token_valid = True

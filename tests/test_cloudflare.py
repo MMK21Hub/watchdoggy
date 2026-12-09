@@ -15,10 +15,10 @@ def _client(cf: FakeCloudflare, *, max_attempts: int = 3):
     http.add("https://api.cloudflare.test", cf.handler)
     config = CloudflareConfig(
         token_env="CF_API_TOKEN",
-        zone_id="zone123",
+        zone_id="example.com",
         records=(
-            RecordSpec(zone="example.com", name="www.example.com", type="A"),
-            RecordSpec(zone="example.com", name="www.example.com", type="AAAA"),
+            RecordSpec(name="www.example.com", type="A"),
+            RecordSpec(name="www.example.com", type="AAAA"),
         ),
         ttl_seconds=60,
         api_base_url="https://api.cloudflare.test/client/v4",

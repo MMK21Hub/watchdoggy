@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
+from watchdoggy.models import Role
 
-import pytest
-
-from watchdoggy.models import CheckClass, Role
-
-from .harness import FakeProber, build_node, peer_heartbeat
+from .harness import build_node, peer_heartbeat
 
 
 def _record_peer_alive(node, *, role: str = "PRIMARY", fingerprint: str | None = None, nonce: str = "n1"):
@@ -150,7 +146,7 @@ def test_takeover_blocked_on_config_mismatch(tmp_path):
     _record_peer_alive(node, fingerprint="mismatch-fingerprint")
     # Heartbeat is fresh now, so inbound class succeeds -> no quorum. Force it stale.
     node.heartbeats.last_inbound_monotonic = None
-    node.harnesses_fingerprint = "mismatch"  # noqa: SLF001
+    node.harnesses_fingerprint = "mismatch"
 
     for _ in range(6):
         node.engine.monitor_cycle()
@@ -191,7 +187,7 @@ def test_degraded_storage_blocks_takeover(tmp_path):
     node.engine.bootstrap()
     node.engine.serve_demote("to-standby")
     # Simulate degraded storage.
-    node.store._enter_degraded("disk full")  # noqa: SLF001
+    node.store._enter_degraded("disk full")
     node.prober.icmp_up = False
     node.prober.http_ok = False
     for _ in range(6):
@@ -237,8 +233,9 @@ def test_takeover_demotes_peer_first(tmp_path):
     calls: list[str] = []
 
     def demote_handler(method, url, *, headers=None, body=None, timeout=5.0):
-        from watchdoggy.http import HttpResponse
         import json
+
+        from watchdoggy.http import HttpResponse
 
         calls.append("demote")
         return HttpResponse(200, json.dumps({"ok": True, "role": "STANDBY"}).encode())

@@ -11,7 +11,7 @@ from watchdoggy.ipdiscovery import IpDiscovery
 from watchdoggy.logging_utils import EventLog, configure_logging
 from watchdoggy.monitor import HeartbeatTracker, RemoteMonitor
 from watchdoggy.peer import PeerClient
-from watchdoggy.probes import LocalChecker, LocalCheckResult
+from watchdoggy.probes import LocalChecker
 from watchdoggy.state import StateStore
 
 from .fakes import FakeCaddy, FakeCloudflare, FakeEcho, FakeInternet, RoutingHttpClient
@@ -77,13 +77,13 @@ def build_node(
     interval: float = 30.0,
     inbound_timeout: float = 60.0,
     peer_base_url: str = "http://127.0.0.1:9",
-    records: list[dict] | None = None,
+    domains: list[str] | None = None,
+    proxied: bool = False,
     cf_records: list[tuple[str, str, str, str]] | None = None,
     prober: FakeProber | None = None,
     fake_cloudflare: FakeCloudflare | None = None,
 ) -> NodeHarness:
     from .conftest import CF_TOKEN, write_config
-    import os
 
     config_path, secrets_path = write_config(
         tmp_path,
@@ -94,7 +94,8 @@ def build_node(
         interval=interval,
         inbound_timeout=inbound_timeout,
         peer_base_url=peer_base_url,
-        records=records,
+        domains=domains,
+        proxied=proxied,
     )
     config, secrets = load_config(
         config_path, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
@@ -112,7 +113,7 @@ def build_node(
     )
     caddy = FakeCaddy(ok=True)
     internet = FakeInternet(ok=True)
-    cf = fake_cloudflare or FakeCloudflare(zone_id="zone123")
+    cf = fake_cloudflare or FakeCloudflare(zone_id="example.com")
     if cf_records is None:
         cf_records = [
             ("r-a", "www.example.com", "A", "8.8.8.8"),

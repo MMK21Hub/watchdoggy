@@ -41,10 +41,10 @@ class SafeHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             self._wrapped.emit(record)
-        except Exception:  # noqa: BLE001 - deliberately swallow sink failures
+        except Exception:  # noqa: BLE001, S110 - deliberately swallow sink failures
             pass
 
-    def setFormatter(self, fmt: logging.Formatter) -> None:  # noqa: N802 - match API
+    def setFormatter(self, fmt: logging.Formatter) -> None:
         super().setFormatter(fmt)
         self._wrapped.setFormatter(fmt)
 
@@ -80,7 +80,7 @@ class EventLog:
     def _emit(self, level: int, event: str, **fields: Any) -> None:
         try:
             self._log.log(level, event, extra={"fields": fields})
-        except Exception:  # noqa: BLE001 - logging must never crash the daemon
+        except Exception:  # noqa: BLE001, S110 - logging must never crash the daemon
             pass
 
     def debug(self, event: str, **fields: Any) -> None:

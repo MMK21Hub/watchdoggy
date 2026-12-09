@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 
 from watchdoggy.clock import SystemClock
 from watchdoggy.logging_utils import EventLog, SafeHandler, configure_logging
@@ -28,7 +27,7 @@ def test_daemon_resets_window_after_storage_recovery(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
     node.engine.bootstrap()
     node.engine.serve_demote("to-standby")
-    node.store._enter_degraded("simulated disk full")  # noqa: SLF001
+    node.store._enter_degraded("simulated disk full")
     assert node.store.degraded
     # Recover storage; daemon tick should clear degraded and reset the window.
     node.store.try_recover()

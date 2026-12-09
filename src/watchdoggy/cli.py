@@ -5,7 +5,7 @@ import json
 import signal
 import sys
 import threading
-from typing import Sequence
+from collections.abc import Sequence
 
 from .config import ConfigError
 from .daemon import Daemon

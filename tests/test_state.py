@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from watchdoggy.models import Role
-from watchdoggy.state import StateStore, StoredState, TransferProgress
+from watchdoggy.state import StateError, StateStore, StoredState, TransferProgress
 
 
 def test_roundtrip_persists_role_and_transition(tmp_path):
@@ -37,13 +39,9 @@ def test_node_id_mismatch_rejected(tmp_path):
     store.initialize("surrey", "fp")
     store.close()
     other = StateStore(path)
-    try:
+    with pytest.raises(StateError, match="does not match"):
         other.initialize("lboro", "fp")
-        raise AssertionError("expected mismatch")
-    except Exception as exc:
-        assert "does not match" in str(exc)
-    finally:
-        other.close()
+    other.close()
 
 
 def test_write_failure_degrades_but_keeps_memory(tmp_path, monkeypatch):
