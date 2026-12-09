@@ -1,0 +1,23 @@
+[Unit]
+Description=Watchdoggy ingress failover watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=watchdoggy
+Group=watchdoggy
+# The Cloudflare token and peer secret come from this root-owned env file.
+EnvironmentFile=/etc/watchdoggy/watchdoggy.env
+ExecStart=/opt/watchdoggy/.venv/bin/watchdoggy run --config /etc/watchdoggy/config.yaml
+Restart=on-failure
+RestartSec=5s
+StateDirectory=watchdoggy
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/watchdoggy
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,72 @@
+# Watchdoggy configuration (YAML).
+#
+# One file per site. Keep everything except site-specific endpoints/credentials
+# identical between sites: the common-config fingerprint covers managed records,
+# health policy, timing and failover behaviour.
+#
+# Secrets do NOT belong in this file. Supply the Cloudflare token via the env
+# var named by `cloudflare.token_env` (or secrets.yaml), and the peer shared
+# secret via $WATCHDOGGY_PEER_SECRET (or secrets.yaml).
+
+node:
+  id: surrey              # stable unique id for this node
+  site: Surrey            # human-readable site name
+
+# Peer API. Bind only to the Tailscale interface address so it is unreachable
+# from the public internet.
+api:
+  bind: 100.64.0.1
+  port: 8787
+
+peer:
+  node_id: lboro                       # the other node's id
+  base_url: http://100.64.0.2:8787     # the other node's Tailscale API URL
+  heartbeat_interval_seconds: 10
+  request_timeout_seconds: 5
+  max_clock_skew_seconds: 120
+
+cloudflare:
+  token_env: CF_API_TOKEN      # env var holding the zone-scoped DNS token
+  zone_id: 0123456789abcdef0123456789abcdef
+  ttl_seconds: 60
+  max_attempts: 8
+  # api_base_url: https://api.cloudflare.com/client/v4   # override for testing
+  records:                     # every managed record, at BOTH sites
+    - {zone: example.com, name: ingress.example.com, type: A, proxied: false}
+    - {zone: example.com, name: ingress.example.com, type: AAAA, proxied: false}
+
+monitoring:
+  interval_seconds: 30
+  failure_window_seconds: 180
+  # Dedicated DNS-only health URL that reaches Caddy (not only Cloudflare's edge).
+  health_url: https://health.example.com/
+  health_expected_status: 200
+  http_timeout_seconds: 5
+  icmp_timeout_seconds: 2
+  inbound_heartbeat_timeout_seconds: 60
+  sample_success_logs_every: 20
+
+ip_discovery:
+  # At least two services per family; all successful answers must agree.
+  ipv4_services:
+    - https://api.ipify.org
+    - https://ipv4.icanhazip.com
+  ipv6_services:
+    - https://api64.ipify.org
+    - https://ipv6.icanhazip.com
+  timeout_seconds: 5
+
+local:
+  caddy_health_url: http://127.0.0.1:2019/config/   # Caddy admin API
+  caddy_expected_status: 200
+  internet_check_urls:
+    - https://www.cloudflare.com/cdn-cgi/trace
+    - https://api.ipify.org
+  timeout_seconds: 5
+
+state:
+  db_path: /var/lib/watchdoggy/state.db
+  memory_fallback: true
+
+logging:
+  level: INFO

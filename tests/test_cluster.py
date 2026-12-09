@@ -1,0 +1,153 @@
+"""End-to-end two-node tests against real loopback peer servers."""
+
+from __future__ import annotations
+
+from watchdoggy.models import Role
+
+from .cluster import build_cluster
+
+
+def test_bootstrap_primary_writes_dual_stack(tmp_path):
+    cluster = build_cluster(tmp_path)
+    try:
+        surrey = cluster.nodes["surrey"]
+        result = surrey.engine.bootstrap()
+        assert result.ok, result.message
+        assert surrey.engine.role == Role.PRIMARY
+        cf = cluster.world.cloudflare
+        assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+        assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::10"
+        # Standby stays inert.
+        assert cluster.nodes["lboro"].engine.role == Role.UNINITIALISED
+    finally:
+        cluster.close()
+
+
+def test_startup_race_never_selects_primary_automatically(tmp_path):
+    cluster = build_cluster(tmp_path, failure_window=30, interval=10)
+    try:
+        for _ in range(10):
+            cluster.tick_all(advance=10)
+        assert cluster.nodes["surrey"].engine.role == Role.UNINITIALISED
+        assert cluster.nodes["lboro"].engine.role == Role.UNINITIALISED
+        assert cluster.world.cloudflare.mutations == []
+    finally:
+        cluster.close()
+
+
+def test_two_nodes_exchange_heartbeats(tmp_path):
+    cluster = build_cluster(tmp_path)
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        surrey.engine.bootstrap()
+        cluster.tick_all()
+        # After a tick, each node has received the other's heartbeat.
+        assert surrey.heartbeats.view.heartbeat is not None
+        assert lboro.heartbeats.view.heartbeat is not None
+        assert lboro.heartbeats.view.heartbeat.role == "PRIMARY"
+    finally:
+        cluster.close()
+
+
+def test_coordinated_manual_takeover_over_loopback(tmp_path):
+    cluster = build_cluster(tmp_path)
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        assert surrey.engine.bootstrap().ok
+        # Operator designates Lboro as the standby (not inferred from a race).
+        lboro.engine.store.update(role=Role.STANDBY)
+        cluster.tick_all()  # exchange heartbeats so config fingerprints match
+
+        result = lboro.engine.takeover()
+        assert result.ok, result.message
+        assert lboro.engine.role == Role.PRIMARY
+        # Surrey was demoted first and no longer owns DDNS.
+        assert surrey.engine.role == Role.STANDBY
+        # Records now point at Lboro addresses.
+        cf = cluster.world.cloudflare
+        assert cf.record_for("www.example.com", "A")["content"] == "1.1.1.1"
+        assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::20"
+    finally:
+        cluster.close()
+
+
+def test_failback_is_a_manual_coordinated_transfer(tmp_path):
+    cluster = build_cluster(tmp_path)
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        assert surrey.engine.bootstrap().ok
+        lboro.engine.store.update(role=Role.STANDBY)
+        cluster.tick_all()
+        assert lboro.engine.takeover().ok
+        assert surrey.engine.role == Role.STANDBY
+        cluster.tick_all()
+
+        # Failback runs on Surrey (the destination) and swaps primacy back.
+        result = surrey.engine.failback()
+        assert result.ok, result.message
+        assert surrey.engine.role == Role.PRIMARY
+        assert lboro.engine.role == Role.STANDBY
+        cf = cluster.world.cloudflare
+        assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    finally:
+        cluster.close()
+
+
+def test_automatic_takeover_when_primary_disappears(tmp_path):
+    cluster = build_cluster(tmp_path, failure_window=60, interval=10, inbound_timeout=30)
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        assert surrey.engine.bootstrap().ok
+        cluster.tick_all()  # lboro learns surrey's config fingerprint
+        assert lboro.engine.role == Role.UNINITIALISED
+
+        # Manually bring lboro to STANDBY (operator promotes standby, not primary).
+        lboro.engine.store.update(role=Role.STANDBY)
+
+        # Surrey is fully gone: its peer server and outbound heartbeats stop,
+        # and the public paths to it fail. Only Lboro keeps ticking.
+        surrey.peer_server.stop()
+        cluster.world.down.add("surrey")
+        cluster.world.probers["lboro"].icmp_down_addresses.update({"9.9.9.9", "2606:4700::10"})
+
+        for _ in range(20):
+            lboro.daemon.tick()
+            cluster.clock.advance(10)
+
+        assert lboro.engine.role == Role.PRIMARY
+        cf = cluster.world.cloudflare
+        assert cf.record_for("www.example.com", "A")["content"] == "1.1.1.1"
+    finally:
+        cluster.close()
+
+
+def test_no_automatic_failback_after_recovery(tmp_path):
+    cluster = build_cluster(tmp_path, failure_window=60, interval=10, inbound_timeout=30)
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        assert surrey.engine.bootstrap().ok
+        cluster.tick_all()
+        lboro.engine.store.update(role=Role.STANDBY)
+        surrey.peer_server.stop()
+        cluster.world.down.add("surrey")
+        cluster.world.probers["lboro"].icmp_down_addresses.update({"9.9.9.9", "2606:4700::10"})
+        for _ in range(20):
+            lboro.daemon.tick()
+            cluster.clock.advance(10)
+        assert lboro.engine.role == Role.PRIMARY
+
+        # Surrey "comes back": bring its probes back, but it must not reclaim.
+        cluster.world.down.discard("surrey")
+        cluster.world.probers["lboro"].icmp_down_addresses.clear()
+        for _ in range(20):
+            lboro.daemon.tick()
+            cluster.clock.advance(10)
+        assert lboro.engine.role == Role.PRIMARY
+        assert surrey.engine.role in (Role.STANDBY, Role.PRIMARY)
+    finally:
+        cluster.close()

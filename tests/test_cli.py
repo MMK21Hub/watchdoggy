@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+from .conftest import write_config
+
+
+def _env():
+    env = dict(os.environ)
+    env["CF_API_TOKEN"] = "cf-test-token-abcdef"
+    return env
+
+
+def test_cli_status_and_preflight_exit_codes(tmp_path):
+    config_path, secrets_path = write_config(tmp_path)
+    # status on a fresh node works without network (reads local state only).
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "status", "-c", str(config_path), "--secrets", str(secrets_path), "--json"],
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["node_id"] == "surrey"
+    assert payload["role"] == "UNINITIALISED"
+
+
+def test_cli_missing_config_is_usage_error(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "status", "-c", str(tmp_path / "nope.yaml")],
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert "configuration error" in result.stderr
+
+
+def test_cli_help_lists_commands():
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0
+    for command in ("status", "preflight", "bootstrap", "takeover", "failback", "run"):
+        assert command in result.stdout

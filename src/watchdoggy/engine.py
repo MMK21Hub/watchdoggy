@@ -1,0 +1,652 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .clock import Clock, utc_iso
+from .cloudflare import CloudflareClient, CloudflareError, RecordChange
+from .config import Config, Secrets
+from .ipdiscovery import IpDiscovery
+from .logging_utils import EventLog
+from .models import (
+    DnsVerification,
+    IpObservation,
+    PeerHeartbeat,
+    Role,
+)
+from .monitor import HeartbeatTracker, RemoteMonitor, TakeoverDecision
+from .peer import PeerAuthError, PeerClient
+from .probes import LocalChecker, LocalCheckResult
+from .state import StateError, StateStore, StoredState, TransferProgress
+from .util import nonce
+
+
+@dataclass
+class GuardResult:
+    ok: bool
+    reason: str = ""
+    local: LocalCheckResult | None = None
+    observation: IpObservation | None = None
+
+
+@dataclass
+class ActionResult:
+    ok: bool
+    message: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class Engine:
+    """Coordinates role state, DDNS, monitoring-driven takeover and CLI actions."""
+
+    def __init__(
+        self,
+        *,
+        config: Config,
+        secrets: Secrets,
+        clock: Clock,
+        store: StateStore,
+        idiscovery: IpDiscovery,
+        cloudflare: CloudflareClient,
+        local_checker: LocalChecker,
+        peer_client: PeerClient,
+        heartbeats: HeartbeatTracker,
+        monitor: RemoteMonitor,
+        log: EventLog | None = None,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.secrets = secrets
+        self.clock = clock
+        self.store = store
+        self.idiscovery = idiscovery
+        self.cloudflare = cloudflare
+        self.local_checker = local_checker
+        self.peer = peer_client
+        self.heartbeats = heartbeats
+        self.monitor = monitor
+        self.log = log or EventLog()
+        self._sleep = sleep or _default_sleep
+        self.sequence = 0
+        self.last_dns_verification = DnsVerification()
+        self.last_local_check: LocalCheckResult | None = None
+        self.last_reason = ""
+        self._transition_lock = False
+
+    # -- state helpers -------------------------------------------------
+    @property
+    def state(self) -> StoredState:
+        return self.store.load()
+
+    @property
+    def role(self) -> Role:
+        return self.state.role
+
+    def startup(self) -> None:
+        state = self.state
+        if self.store.needs_operator_recovery:
+            # Role/transition could not be loaded: start inert, never guess PRIMARY.
+            self.log.critical(
+                "state_unrecoverable_at_startup",
+                error=self.store.last_error,
+                previous_role=str(state.role),
+            )
+            self._set_role(Role.UNINITIALISED, reason="storage-unrecoverable-at-startup")
+            return
+        if self.store.degraded:
+            self.log.critical(
+                "state_storage_degraded_at_startup",
+                error=self.store.last_error,
+                role=str(state.role),
+            )
+        if state.role == Role.TAKING_OVER and state.transition.in_progress:
+            self.log.warning("resuming_incomplete_transfer", pending=state.transition.pending_records)
+        self.log.info("engine_started", role=str(state.role), node_id=state.node_id)
+
+    def _set_role(self, role: Role, *, reason: str = "", transition: TransferProgress | None = None) -> None:
+        state = self.state
+        if state.role != role:
+            self.log.warning("role_changed", old=str(state.role), new=str(role), reason=reason)
+        state.role = role
+        if transition is not None:
+            state.transition = transition
+        self.store.save(state)
+
+    def _ownership_blocked(self) -> str | None:
+        if self.store.degraded:
+            return f"durable storage degraded: {self.store.last_error}"
+        if self.store.needs_operator_recovery:
+            return "durable storage requires operator recovery"
+        return None
+
+    def _common_config_matches_peer(self) -> tuple[bool, str]:
+        """Compare local fingerprint to the peer's last known fingerprint.
+
+        Uses the most recent heartbeat (even if stale, as during an outage) and
+        falls back to the fingerprint persisted from earlier heartbeats.
+        """
+        local = self.config.common_fingerprint()
+        hb = self.heartbeats.view.heartbeat
+        peer_fp = hb.common_fingerprint if hb is not None else self.state.peer_fingerprint
+        if not peer_fp:
+            return False, "peer common-config fingerprint is not yet known"
+        if peer_fp != local:
+            return False, "peer common-config fingerprint mismatch"
+        return True, ""
+
+    # -- local / DNS checks --------------------------------------------
+    def preflight(self) -> GuardResult:
+        local = self.local_checker.check()
+        self.last_local_check = local
+        if not local.ok:
+            return GuardResult(False, f"local checks failed: {local.detail}", local=local)
+
+        observation = self.idiscovery.observe()
+        if not observation.complete:
+            return GuardResult(
+                False, f"public IP validation failed: {observation.error}", local=local, observation=observation
+            )
+
+        try:
+            self.cloudflare.preflight()
+        except CloudflareError as exc:
+            return GuardResult(False, f"cloudflare preflight failed: {exc}", local=local, observation=observation)
+        except Exception as exc:  # noqa: BLE001 - expected network errors never crash
+            return GuardResult(False, f"cloudflare preflight error: {exc}", local=local, observation=observation)
+
+        return GuardResult(True, "preflight ok", local=local, observation=observation)
+
+    def _record_observation(self, observation: IpObservation) -> None:
+        if observation.complete:
+            self.store.update(
+                ipv4=observation.ipv4,
+                ipv6=observation.ipv6,
+                ip_observed_at=utc_iso(self.clock.utcnow()),
+            )
+
+    def refresh_observation(self, observation: IpObservation) -> None:
+        """Public wrapper used by the daemon for standby address refresh."""
+        self._record_observation(observation)
+
+    # -- DDNS ----------------------------------------------------------
+    def ddns_cycle(self) -> DnsVerification:
+        """Primary-only routine DDNS. No API mutation when records match."""
+        state = self.state
+        if state.role != Role.PRIMARY:
+            return DnsVerification(False, "not-primary")
+        observation = self.idiscovery.observe()
+        self._record_observation(observation)
+        if not observation.complete:
+            # Never alter either family, and never substitute cached addresses.
+            detail = f"skipping DDNS: {observation.error}"
+            self.log.warning("ddns_skipped", detail=detail)
+            self.last_dns_verification = DnsVerification(False, detail, utc_iso(self.clock.utcnow()))
+            return self.last_dns_verification
+
+        try:
+            resolved = self.cloudflare.preflight()
+            changes = self.cloudflare.plan(observation.ipv4, observation.ipv6, resolved)
+        except CloudflareError as exc:
+            detail = f"DDNS preflight/plan failed: {exc}"
+            self.log.error("ddns_error", detail=detail)
+            self.last_dns_verification = DnsVerification(False, detail, utc_iso(self.clock.utcnow()))
+            return self.last_dns_verification
+
+        if not changes:
+            self.log.debug("ddns_noop", ipv4=observation.ipv4, ipv6=observation.ipv6)
+            self.last_dns_verification = DnsVerification(
+                True, "records already match", utc_iso(self.clock.utcnow())
+            )
+            return self.last_dns_verification
+
+        self.log.info(
+            "ddns_updating",
+            changes=[
+                {"record": c.spec.key, "from": c.old_content, "to": c.new_content} for c in changes
+            ],
+        )
+        verification = self._apply_changes_forward(changes)
+        self.last_dns_verification = verification
+        self._log_effective_ttls()
+        return verification
+
+    def _apply_changes_forward(self, changes: list[RecordChange]) -> DnsVerification:
+        applied = 0
+        for change in changes:
+            try:
+                self.cloudflare.update_record(change)
+            except CloudflareError as exc:
+                self.log.error(
+                    "ddns_partial_failure",
+                    record=change.spec.key,
+                    applied=applied,
+                    total=len(changes),
+                    error=str(exc),
+                )
+                detail = f"updated {applied}/{len(changes)} records; {change.spec.key} failed: {exc}"
+                return DnsVerification(False, detail, utc_iso(self.clock.utcnow()), self._records_json(changes))
+            applied += 1
+            self.log.info(
+                "ddns_record_updated",
+                record=change.spec.key,
+                content=change.new_content,
+                verified=change.verified,
+            )
+        return DnsVerification(
+            True, f"updated and verified {applied} record(s)", utc_iso(self.clock.utcnow()), self._records_json(changes)
+        )
+
+    def _records_json(self, changes: list[RecordChange]) -> list[dict[str, Any]]:
+        return [
+            {
+                "record": c.spec.key,
+                "old": c.old_content,
+                "new": c.new_content,
+                "applied": c.applied,
+                "verified": c.verified,
+            }
+            for c in changes
+        ]
+
+    def _log_effective_ttls(self) -> None:
+        for record, ttl in self.cloudflare.effective_ttl_notes.items():
+            self.log.warning(
+                "cloudflare_effective_ttl_differs", record=record, effective_ttl=ttl, requested_ttl=self.config.cloudflare.ttl_seconds
+            )
+
+    # -- heartbeats ----------------------------------------------------
+    def local_heartbeat(self) -> PeerHeartbeat:
+        self.sequence += 1
+        state = self.state
+        return PeerHeartbeat(
+            node_id=self.config.node_id,
+            role=str(state.role),
+            ipv4=state.ipv4,
+            ipv6=state.ipv6,
+            common_fingerprint=self.config.common_fingerprint(),
+            timestamp=utc_iso(self.clock.utcnow()),
+            sequence=self.sequence,
+            nonce=nonce(),
+        )
+
+    def send_heartbeat(self) -> None:
+        try:
+            self.peer.send_heartbeat(self.local_heartbeat())
+        except (PeerAuthError, ValueError) as exc:
+            self.log.warning("outbound_heartbeat_failed", error=str(exc))
+
+    def on_peer_heartbeat(self, heartbeat: PeerHeartbeat) -> None:
+        if heartbeat.node_id != self.config.peer.node_id:
+            self.log.warning("peer_heartbeat_wrong_node", node_id=heartbeat.node_id)
+            return
+        accepted = self.heartbeats.record(heartbeat, self.clock.monotonic())
+        if accepted:
+            state = self.state
+            if state.peer_fingerprint != heartbeat.common_fingerprint:
+                self.store.update(peer_fingerprint=heartbeat.common_fingerprint)
+            self.log.debug(
+                "peer_heartbeat_received",
+                role=heartbeat.role,
+                ipv4=heartbeat.ipv4,
+                ipv6=heartbeat.ipv6,
+            )
+            if state.role == Role.PRIMARY and heartbeat.role == "PRIMARY":
+                self._reconcile_dual_primary()
+
+    # -- automatic takeover --------------------------------------------
+    def monitor_cycle(self) -> None:
+        if self.role in (Role.UNINITIALISED, Role.CONFLICT, Role.TAKING_OVER):
+            # Still receive heartbeats, but never auto-take-over from these states.
+            return
+        decision = self.monitor.evaluate()
+        self._persist_check_snapshot(decision)
+        if not decision.triggered:
+            return
+        self.log.warning(
+            "automatic_takeover_triggered", reason=decision.reason, evidence=[e.to_json() for e in decision.evidence]
+        )
+        self.attempt_automatic_takeover(decision)
+
+    def _persist_check_snapshot(self, decision: TakeoverDecision) -> None:
+        try:
+            snapshot = {
+                "at": utc_iso(self.clock.utcnow()),
+                "reason": decision.reason,
+                "window_started": self.monitor.window_started,
+                "classes": [s.to_json() for s in decision.checks],
+            }
+            self.store.update(last_check_json=json.dumps(snapshot, sort_keys=True))
+        except (StateError, ValueError, TypeError) as exc:
+            self.log.warning("check_snapshot_persist_failed", error=str(exc))
+
+    def attempt_automatic_takeover(self, decision: TakeoverDecision) -> ActionResult:
+        blocked = self._ownership_blocked()
+        if blocked:
+            self._abandon_takeover(blocked)
+            return ActionResult(False, f"takeover blocked: {blocked}")
+
+        if self.role not in (Role.STANDBY,):
+            self._abandon_takeover(f"cannot auto-take-over from {self.role}")
+            return ActionResult(False, f"takeover not permitted from {self.role}")
+
+        matches, why = self._common_config_matches_peer()
+        if not matches:
+            self._abandon_takeover(why)
+            return ActionResult(False, f"takeover blocked: {why}")
+
+        guard = self.preflight()
+        if not guard.ok:
+            self._abandon_takeover(guard.reason)
+            return ActionResult(False, f"takeover blocked: {guard.reason}")
+
+        # Re-verify the failure still holds after local guards (fresh sample).
+        final = self.monitor.collect()
+        if any(s.ok for s in final):
+            self._abandon_takeover("remote check recovered during preflight")
+            self.monitor.reset_window()
+            return ActionResult(False, "takeover abandoned: remote check recovered")
+
+        return self._begin_takeover(
+            ipv4=guard.observation.ipv4,
+            ipv6=guard.observation.ipv6,
+            reason=f"auto:{decision.reason}",
+            forced=False,
+        )
+
+    def _abandon_takeover(self, reason: str) -> None:
+        self.log.warning("takeover_abandoned", reason=reason)
+        self.last_reason = reason
+
+    def _begin_takeover(self, *, ipv4: str | None, ipv6: str | None, reason: str, forced: bool) -> ActionResult:
+        if ipv4 is None or ipv6 is None:
+            return ActionResult(False, "fresh dual-stack addresses required")
+        if self._transition_lock:
+            return ActionResult(False, "a role transition is already running")
+        self._transition_lock = True
+        try:
+            # Preflight/plan BEFORE committing TAKING_OVER so a Cloudflare failure
+            # before any mutation leaves us in the prior role (abort, stay standby).
+            try:
+                resolved = self.cloudflare.preflight()
+                changes = self.cloudflare.plan(ipv4, ipv6, resolved)
+            except CloudflareError as exc:
+                detail = f"transfer blocked, cloudflare unavailable before mutation: {exc}"
+                self.log.error("transfer_cloudflare_unavailable", error=str(exc))
+                self.last_dns_verification = DnsVerification(False, detail, utc_iso(self.clock.utcnow()))
+                return ActionResult(False, detail)
+
+            transition = TransferProgress(
+                in_progress=True,
+                started_at=utc_iso(self.clock.utcnow()),
+                desired_ipv4=ipv4,
+                desired_ipv6=ipv6,
+                pending_records=[c.spec.key for c in changes],
+                reason=reason,
+            )
+            self._set_role(Role.TAKING_OVER, reason=reason, transition=transition)
+            self.log.warning("takeover_started", reason=reason, forced=forced, ipv4=ipv4, ipv6=ipv6)
+            return self._converge_transfer(forced=forced)
+        finally:
+            self._transition_lock = False
+
+    def _converge_transfer(self, *, forced: bool) -> ActionResult:
+        state = self.state
+        transition = state.transition
+        if transition.desired_ipv4 is None or transition.desired_ipv6 is None:
+            return ActionResult(False, "transfer has no desired addresses")
+
+        # Re-plan from current state; a resumed transfer must converge forward.
+        try:
+            resolved = self.cloudflare.preflight()
+            changes = self.cloudflare.plan(transition.desired_ipv4, transition.desired_ipv6, resolved)
+        except CloudflareError as exc:
+            # A resumed transfer (some records already applied forward) must keep
+            # TAKING_OVER and retry; a fresh attempt has not mutated anything yet.
+            if transition.pending_records and len(transition.pending_records) == len(
+                self.config.cloudflare.records
+            ):
+                self.log.error("transfer_cloudflare_unavailable", error=str(exc))
+                self._set_role(Role.STANDBY, reason="transfer-aborted-pre-mutation", transition=TransferProgress())
+                return ActionResult(False, f"transfer aborted: cloudflare unavailable before mutation: {exc}")
+            self.log.error("transfer_cloudflare_unavailable", error=str(exc))
+            verification = DnsVerification(
+                False, f"transfer paused, cloudflare unavailable: {exc}", utc_iso(self.clock.utcnow())
+            )
+            self.last_dns_verification = verification
+            return ActionResult(False, verification.detail)
+
+        verification = self._apply_changes_forward(changes)
+        self.last_dns_verification = verification
+        self._log_effective_ttls()
+        if not verification.verified:
+            # Stay TAKING_OVER; forward convergence resumes on restart/next attempt.
+            self.log.error("transfer_incomplete", detail=verification.detail)
+            state = self.state
+            state.transition.pending_records = [c.spec.key for c in changes if not c.verified]
+            self.store.save(state)
+            return ActionResult(False, verification.detail)
+
+        verification = self._confirm_all_records(transition.desired_ipv4, transition.desired_ipv6)
+        self.last_dns_verification = verification
+        if not verification.verified:
+            return ActionResult(False, verification.detail)
+
+        completed = TransferProgress(in_progress=False, started_at=transition.started_at, reason=transition.reason)
+        self._set_role(Role.PRIMARY, reason=f"transfer-complete:{transition.reason}", transition=completed)
+        self.monitor.reset_window()
+        self.log.warning("takeover_complete", reason=transition.reason, forced=forced)
+        return ActionResult(True, "takeover complete", {"verification": verification.to_json()})
+
+    def _confirm_all_records(self, ipv4: str, ipv6: str) -> DnsVerification:
+        try:
+            resolved = self.cloudflare.preflight()
+            changes = self.cloudflare.plan(ipv4, ipv6, resolved)
+        except CloudflareError as exc:
+            return DnsVerification(False, f"final verification failed: {exc}", utc_iso(self.clock.utcnow()))
+        if changes:
+            return DnsVerification(
+                False,
+                "records do not all match desired addresses after transfer",
+                utc_iso(self.clock.utcnow()),
+                self._records_json(changes),
+            )
+        return DnsVerification(True, "all managed records verified", utc_iso(self.clock.utcnow()))
+
+    def resume_transfer(self) -> ActionResult | None:
+        state = self.state
+        if state.role != Role.TAKING_OVER:
+            return None
+        blocked = self._ownership_blocked()
+        if blocked:
+            self.log.error("transfer_resume_blocked", reason=blocked)
+            return ActionResult(False, f"transfer resume blocked: {blocked}")
+        self.log.warning("resuming_transfer_forward")
+        return self._converge_transfer(forced=False)
+
+    # -- manual operations --------------------------------------------
+    def bootstrap(self) -> ActionResult:
+        state = self.state
+        if state.role != Role.UNINITIALISED:
+            return ActionResult(False, f"bootstrap requires UNINITIALISED state, currently {state.role}")
+        blocked = self._ownership_blocked()
+        if blocked:
+            return ActionResult(False, f"bootstrap blocked: {blocked}")
+        guard = self.preflight()
+        if not guard.ok:
+            return ActionResult(False, f"bootstrap blocked: {guard.reason}")
+        self._record_observation(guard.observation)
+        result = self._begin_takeover(
+            ipv4=guard.observation.ipv4,
+            ipv6=guard.observation.ipv6,
+            reason="manual:bootstrap",
+            forced=False,
+        )
+        return result
+
+    def takeover(
+        self,
+        *,
+        force: bool = False,
+        acknowledge_fingerprint: str | None = None,
+        reason: str = "manual:takeover",
+    ) -> ActionResult:
+        state = self.state
+        if state.role != Role.STANDBY:
+            return ActionResult(False, f"takeover requires STANDBY state, currently {state.role}")
+        blocked = self._ownership_blocked()
+        if blocked:
+            return ActionResult(False, f"takeover blocked: {blocked}")
+
+        matches, why = self._common_config_matches_peer()
+        if not matches:
+            if not force:
+                return ActionResult(False, f"config mismatch blocks takeover ({why}); use --force to acknowledge")
+            if acknowledge_fingerprint is None:
+                return ActionResult(
+                    False, "forced takeover with a config mismatch requires --acknowledge-fingerprint"
+                )
+            if acknowledge_fingerprint != self.config.common_fingerprint():
+                return ActionResult(False, "acknowledged fingerprint does not match local config fingerprint")
+            self.log.warning("forced_takeover_with_config_mismatch", detail=why)
+
+        guard = self.preflight()
+        if not guard.ok:
+            return ActionResult(False, f"takeover blocked: {guard.reason}")
+
+        if not force:
+            demote = self._request_peer_demote()
+            if not demote.ok:
+                return ActionResult(
+                    False, f"peer demotion failed: {demote.message}; use --force if the peer is unreachable"
+                )
+
+        self._record_observation(guard.observation)
+        return self._begin_takeover(
+            ipv4=guard.observation.ipv4,
+            ipv6=guard.observation.ipv6,
+            reason=reason + (":forced" if force else ""),
+            forced=force,
+        )
+
+    def failback(
+        self,
+        *,
+        force: bool = False,
+        acknowledge_fingerprint: str | None = None,
+    ) -> ActionResult:
+        """Manual coordinated transfer back to the original site.
+
+        Runs on the destination node (currently STANDBY) and behaves exactly
+        like a takeover, with no special automatic restoration behaviour.
+        """
+        return self.takeover(
+            force=force,
+            acknowledge_fingerprint=acknowledge_fingerprint,
+            reason="manual:failback",
+        )
+
+    def _request_peer_demote(self) -> ActionResult:
+        try:
+            ack = self.peer.request_demote("takeover")
+        except (PeerAuthError, ValueError) as exc:
+            return ActionResult(False, str(exc))
+        role = ack.get("role")
+        if role not in ("STANDBY", "DEGRADED", "UNINITIALISED"):
+            return ActionResult(False, f"peer reported unexpected role {role!r} after demote")
+        self.log.info("peer_demoted", peer_role=role)
+        return ActionResult(True, "peer demoted", ack)
+
+    def serve_demote(self, reason: str) -> dict[str, Any]:
+        """Peer-requested demotion. Only a PRIMARY demotes itself."""
+        state = self.state
+        if state.role != Role.PRIMARY:
+            self.log.info("demote_request_ignored", role=str(state.role), reason=reason)
+            return {"role": str(state.role), "changed": False}
+        self.log.warning("demoted_by_peer", reason=reason)
+        self.monitor.reset_window()
+        self._set_role(Role.STANDBY, reason=f"peer-demote:{reason}", transition=TransferProgress())
+        return {"role": str(Role.STANDBY), "changed": True}
+
+    # -- dual-primary reconciliation ----------------------------------
+    def _reconcile_dual_primary(self) -> None:
+        self.log.warning("dual_primary_detected", peer=self.config.peer.node_id)
+        blocked = self._ownership_blocked()
+        if blocked:
+            self.log.error("dual_primary_storage_blocked", reason=blocked)
+            self._set_role(Role.CONFLICT, reason=f"dual-primary:{blocked}")
+            return
+        try:
+            resolved = self.cloudflare.preflight()
+        except CloudflareError as exc:
+            self.log.error("dual_primary_cannot_read_dns", error=str(exc))
+            self._set_role(Role.CONFLICT, reason="dual-primary:dns-unreadable")
+            return
+        peer_hb = self.heartbeats.view.heartbeat
+        peer_addrs = {(peer_hb.ipv4 or "").lower(), (peer_hb.ipv6 or "").lower()}
+        local_state = self.state
+        local_addrs = {(local_state.ipv4 or "").lower(), (local_state.ipv6 or "").lower()}
+        records = [r for r in resolved.values() if r.name in {s.name for s in self.config.cloudflare.records}]
+        contents = {r.content.lower() for r in records}
+        if contents and contents.issubset(peer_addrs):
+            self.log.warning("dual_primary_peer_owns_dns", action="demote-self")
+            self._set_role(Role.STANDBY, reason="dual-primary:peer-owns-dns")
+            return
+        if contents and contents.issubset(local_addrs):
+            self.log.warning("dual_primary_local_owns_dns", action="hold-primary")
+            return
+        self.log.error("dual_primary_conflict", contents=sorted(contents))
+        self._set_role(Role.CONFLICT, reason="dual-primary:ambiguous-dns")
+
+    # -- status --------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        state = self.state
+        hb = self.heartbeats.view
+        last_checks = _parse_check_snapshot(state.last_check_json)
+        return {
+            "node_id": state.node_id,
+            "site": self.config.site,
+            "role": str(state.role),
+            "transition": state.transition.to_json(),
+            "degraded": self.store.degraded,
+            "storage": {
+                "degraded": self.store.degraded,
+                "in_memory_only": self.store.in_memory_only,
+                "needs_operator_recovery": self.store.needs_operator_recovery,
+                "last_error": self.store.last_error,
+            },
+            "ip": {"ipv4": state.ipv4, "ipv6": state.ipv6, "observed_at": state.ip_observed_at},
+            "peer": {
+                "node_id": self.config.peer.node_id,
+                "heartbeat": hb.to_json(),
+                "config_matches": self._common_config_matches_peer()[0],
+            },
+            "last_checks": last_checks,
+            "local_check": None
+            if self.last_local_check is None
+            else {
+                "caddy_ok": self.last_local_check.caddy_ok,
+                "internet_ok": self.last_local_check.internet_ok,
+                "detail": self.last_local_check.detail,
+            },
+            "last_dns_verification": self.last_dns_verification.to_json(),
+            "last_reason": self.last_reason,
+            "config_fingerprint": self.config.common_fingerprint(),
+            "now": utc_iso(self.clock.utcnow()),
+        }
+
+
+def _parse_check_snapshot(raw: str) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _default_sleep(seconds: float) -> None:
+    import time
+
+    time.sleep(seconds)

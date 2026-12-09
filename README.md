@@ -1,0 +1,156 @@
+# Watchdoggy
+
+Active/standby ingress failover for a two-site homelab. One Python daemon runs
+at each site (`surrey` and `lboro`). The **PRIMARY** node keeps the managed
+Cloudflare A/AAAA records pointing at its own public IPv4/IPv6 addresses and
+performs DDNS when they change. The **STANDBY** node watches the primary and
+takes over only when it can confirm, in several independent ways, that the
+primary is really gone.
+
+Version 1 works with nothing else running at either site: no shared database,
+no monitoring service, no application health checks. Tailscale is used only for
+heartbeats and coordinated operator actions. Public monitoring and Cloudflare
+access go over the ordinary internet.
+
+## What it does
+
+- **One global role.** `PRIMARY` or `STANDBY` for the whole ingress, not per
+  service. Failover moves every managed record together.
+- **Strict, best-effort takeover.** The standby must see all four remote check
+  classes fail continuously for the full failure window, and the conditions must
+  still hold on an immediate final check, before it takes over:
+  1. ICMP to the primary's advertised public IPv4/IPv6,
+  2. the dedicated public Caddy health URL,
+  3. an authenticated inbound heartbeat from the primary,
+  4. an authenticated outbound heartbeat to the primary.
+- **Multiple local guards before any ownership change**: local Caddy admin
+  health, outbound internet, freshly validated dual-stack public addresses, and
+  Cloudflare token/record preflight. Storage must be healthy too.
+- **DDNS even without failover.** The primary discovers its public addresses
+  from two echo services per family, rejects private/loopback/link-local/unspecified
+  addresses, requires agreement, and makes no API writes when records already
+  match.
+- **Manual control.** `bootstrap`, `takeover`, `takeover --force`, `failback`.
+  There is no automatic failback.
+- **Durable and crash-safe.** Local SQLite state with WAL/FULL sync. On write
+  failure it degrades to memory (the primary can keep doing safe DDNS) and
+  blocks all ownership changes until storage recovers. A corrupt/unreadable DB
+  makes the daemon start inert rather than guessing it is primary.
+- **Structured logs** to stderr/journald, UTC timestamps, credentials redacted.
+
+## Requirements
+
+- Python 3.12+ on Linux (ARM and x86).
+- Each site: dynamic public IPv4 and IPv6, router forwarding to local Caddy, a
+  DNS-only public Caddy health URL, outbound access to Tailscale, the echo
+  services, and Cloudflare.
+- A Cloudflare API token limited to DNS read/edit on the configured zones.
+- A shared peer secret (>= 16 characters) used to HMAC-sign peer requests.
+
+## Install
+
+```sh
+uv sync --all-groups          # or: pip install .
+```
+
+## Configure
+
+Copy the examples and edit them:
+
+```sh
+cp config.example.yaml /etc/watchdoggy/config.yaml
+install -m 600 secrets.example.yaml /etc/watchdoggy/secrets.yaml   # optional
+```
+
+Keep everything except site-specific endpoints and credentials identical on
+both nodes. The **common-config fingerprint** covers managed records, health
+policy, timing, and failover behaviour; it deliberately excludes credentials,
+the peer URL, the local Caddy URL, and echo service URLs. A fingerprint mismatch
+blocks automatic takeover, and manual takeover requires `--acknowledge-fingerprint`
+to proceed.
+
+Secrets are never written to config, logs, or SQLite. Prefer environment
+variables (for systemd, an `EnvironmentFile`):
+
+```sh
+CF_API_TOKEN=...                # or the env var named by cloudflare.token_env
+WATCHDOGGY_PEER_SECRET=...      # >= 16 characters
+```
+
+The peer API should bind only to the Tailscale interface address
+(e.g. `api.bind: 100.64.0.1`), so it is not reachable from the public internet.
+
+## Operate
+
+```sh
+watchdoggy -c /etc/watchdoggy/config.yaml status          # role, IPs, checks, DNS state
+watchdoggy -c /etc/watchdoggy/config.yaml preflight       # local readiness only
+watchdoggy -c /etc/watchdoggy/config.yaml bootstrap       # establish the FIRST primary
+watchdoggy -c /etc/watchdoggy/config.yaml takeover        # coordinated transfer to this node
+watchdoggy -c /etc/watchdoggy/config.yaml takeover --force
+watchdoggy -c /etc/watchdoggy/config.yaml failback        # coordinated transfer back
+watchdoggy -c /etc/watchdoggy/config.yaml run             # the daemon (systemd)
+```
+
+Bootstrapping is explicit. A fresh node starts `UNINITIALISED` and never writes
+DNS. Designate the standby by running `bootstrap` on the intended primary; the
+other node stays standby.
+
+### Manual takeover / failback flow
+
+`takeover` runs on the node that should become primary:
+
+1. destination preflight (local Caddy, internet, dual-stack IPs, Cloudflare),
+2. ask the current primary to demote and stop DDNS, and verify acknowledgment,
+3. move to `TAKING_OVER`, update and read back every managed record,
+4. become `PRIMARY` only after Cloudflare confirms all records.
+
+`--force` skips only the remote failure window and old-primary demotion. It does
+**not** skip storage health, local Caddy/internet checks, fresh dual-stack IP
+validation, or Cloudflare preflight. When the common config does not match the
+peer, forced takeover also needs `--acknowledge-fingerprint <local fingerprint>`
+(shown by `status`).
+
+`failback` is just a coordinated transfer to the original site; it has no special
+automatic restoration behaviour.
+
+## systemd
+
+See `deploy/watchdoggy.service`. Put it at
+`/etc/systemd/system/watchdoggy.service`, put the token/secret in
+`/etc/watchdoggy/watchdoggy.env` (mode 600), then:
+
+```sh
+systemctl enable --now watchdoggy
+journalctl -u watchdoggy -f
+```
+
+`journalctl` is the v1 incident-history interface.
+
+## How it stays safe
+
+- Only the primary writes DNS during normal operation.
+- No API mutation when records already match; each mutation is read back and
+  verified.
+- If addresses cannot be validated, neither family's records are touched and no
+  cached address is substituted.
+- Partial transfers stay in `TAKING_OVER` and converge forward with bounded,
+  jittered retries and `Retry-After` handling — never rolling back.
+- Two nodes cannot distinguish every site failure from a partition, so
+  best-effort takeover can produce dual primaries. On detecting a dual primary
+  the node reconciles against current Cloudflare records: if one peer clearly
+  owns the records it demotes itself, otherwise both enter `CONFLICT` and stop
+  writing DNS for operator resolution.
+
+See `REQUIREMENTS.md` for the full specification and the acceptance tests it
+maps to.
+
+## Development
+
+```sh
+uv run pytest                 # unit tests + two-node loopback integration harness
+```
+
+The tests mock Cloudflare, the IP echo services, HTTP/ICMP probes, the clocks,
+and storage faults; production DNS is never contacted. The integration harness
+in `tests/cluster.py` runs two real engines with real peer servers on loopback.
