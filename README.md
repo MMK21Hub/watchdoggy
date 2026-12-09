@@ -55,12 +55,18 @@ uv sync --all-groups          # or: pip install .
 
 ## Configure
 
-Copy the examples and edit them:
+One file describes **both** sites. Copy the example to each host and select the
+node at runtime:
 
 ```sh
 cp config.example.yaml /etc/watchdoggy/config.yaml
 install -m 600 secrets.example.yaml /etc/watchdoggy/secrets.yaml   # optional
 ```
+
+Each host picks which node it is with `--node <id>`, `$WATCHDOGGY_NODE`, or (if
+neither is set) auto-detection: the host's FQDN (`hostname -f`) must equal
+exactly one node's `fqdn`; otherwise the daemon refuses to start. Because both
+hosts read the *same bytes*, the common config is identical by construction.
 
 Adding a domain is one line under `ddns.domains`:
 
@@ -75,15 +81,29 @@ cloudflare:
 ```
 
 Each domain gets an `A` and `AAAA` record by default; set `ddns.a: false` or
-`ddns.aaaa: false` to skip a family. TTL, proxied status and the zone are global
+`ddns.aaaa: false` to skip a family. A domain may instead be an object to
+override the defaults and/or restrict which nodes may serve it with
+`valid_nodes`:
+
+```yaml
+ddns:
+  domains:
+    - {domain: lboro-app.example.com, valid_nodes: [lboro]}  # pinned to Lboro
+    - {domain: api.example.com, proxied: true, aaaa: false}
+```
+
+`valid_nodes` limits which nodes the name may resolve to. Listing a single node
+pins it there (it keeps that node's address — the last one advertised via its
+heartbeat — even while that node is down). Omitting it — or listing every node —
+is ordinary active/standby failover. TTL, proxied status and the zone are global
 under `cloudflare`.
 
-Keep everything except site-specific endpoints and credentials identical on
-both nodes. The **common-config fingerprint** covers managed domains, health
-policy, timing, and failover behaviour; it deliberately excludes credentials,
-the peer URL, the local Caddy URL, and echo service URLs. A fingerprint mismatch
-blocks automatic takeover, and manual takeover requires `--acknowledge-fingerprint`
-to proceed.
+The **common-config fingerprint** covers managed domains (including
+`valid_nodes`), health
+policy, timing, and failover behaviour; it deliberately excludes per-node
+endpoints (`api`, `advertise`, `peer_url`, Caddy URL, echo services) and
+credentials. A fingerprint mismatch blocks automatic takeover, and manual
+takeover requires `--acknowledge-fingerprint` to proceed.
 
 Secrets are never written to config, logs, or SQLite. Prefer environment
 variables (for systemd, an `EnvironmentFile`):
@@ -91,21 +111,24 @@ variables (for systemd, an `EnvironmentFile`):
 ```sh
 CF_API_TOKEN=...                # or the env var named by cloudflare.token_env
 WATCHDOGGY_PEER_SECRET=...      # >= 16 characters
+WATCHDOGGY_NODE=surrey          # which node this host is (optional)
 ```
 
-The peer API should bind only to the Tailscale interface address
-(e.g. `api.bind: 100.64.0.1`), so it is not reachable from the public internet.
+Each node's peer API should bind only to its Tailscale interface address
+(`api.bind`), so it is not reachable from the public internet.
 
 ## Operate
 
+All commands take `--node <id>` (or `$WATCHDOGGY_NODE`):
+
 ```sh
-watchdoggy -c /etc/watchdoggy/config.yaml status          # role, IPs, checks, DNS state
-watchdoggy -c /etc/watchdoggy/config.yaml preflight       # local readiness only
-watchdoggy -c /etc/watchdoggy/config.yaml bootstrap       # establish the FIRST primary
-watchdoggy -c /etc/watchdoggy/config.yaml takeover        # coordinated transfer to this node
-watchdoggy -c /etc/watchdoggy/config.yaml takeover --force
-watchdoggy -c /etc/watchdoggy/config.yaml failback        # coordinated transfer back
-watchdoggy -c /etc/watchdoggy/config.yaml run             # the daemon (systemd)
+watchdoggy -c config.yaml --node surrey status        # role, IPs, checks, DNS state
+watchdoggy -c config.yaml --node surrey preflight     # local readiness only
+watchdoggy -c config.yaml --node surrey bootstrap     # establish the FIRST primary
+watchdoggy -c config.yaml --node lboro takeover       # coordinated transfer to this node
+watchdoggy -c config.yaml --node lboro takeover --force
+watchdoggy -c config.yaml --node lboro failback       # coordinated transfer back
+watchdoggy -c config.yaml --node surrey run           # the daemon (systemd)
 ```
 
 Bootstrapping is explicit. A fresh node starts `UNINITIALISED` and never writes
@@ -133,8 +156,8 @@ automatic restoration behaviour.
 ## systemd
 
 See `deploy/watchdoggy.service`. Put it at
-`/etc/systemd/system/watchdoggy.service`, put the token/secret in
-`/etc/watchdoggy/watchdoggy.env` (mode 600), then:
+`/etc/systemd/system/watchdoggy.service`, put the token/secret and this host's
+`WATCHDOGGY_NODE` in `/etc/watchdoggy/watchdoggy.env` (mode 600), then:
 
 ```sh
 systemctl enable --now watchdoggy

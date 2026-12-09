@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
@@ -18,6 +19,13 @@ from .state import StateError
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", "-c", default="config.yaml", help="path to config YAML")
     parser.add_argument("--secrets", default=None, help="path to secrets YAML (optional)")
+    parser.add_argument(
+        "--node",
+        "-n",
+        default=os.environ.get("WATCHDOGGY_NODE"),
+        help="node id this host is (defaults to $WATCHDOGGY_NODE, else auto-detect "
+        "from nodes.*.hostnames)",
+    )
     parser.add_argument("--log-level", default=None, help="override logging level")
 
 
@@ -99,6 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         runtime = build_runtime(
             args.config,
+            node=args.node,
             secrets_path=args.secrets,
             serve_peer=args.command == "run" and not getattr(args, "no_serve_peer", False),
             log_level=args.log_level,

@@ -77,8 +77,8 @@ def build_node(
     failure_window: float = 180.0,
     interval: float = 30.0,
     inbound_timeout: float = 60.0,
-    peer_base_url: str = "http://127.0.0.1:9",
-    domains: list[str] | None = None,
+    advertise: dict[str, str] | None = None,
+    domains: list[str | dict] | None = None,
     proxied: bool = False,
     cf_records: list[tuple[str, str, str, str]] | None = None,
     prober: FakeProber | None = None,
@@ -94,12 +94,12 @@ def build_node(
         failure_window=failure_window,
         interval=interval,
         inbound_timeout=inbound_timeout,
-        peer_base_url=peer_base_url,
+        advertise=advertise,
         domains=domains,
         proxied=proxied,
     )
     config, secrets = load_config(
-        config_path, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
+        config_path, node=node_id, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
     )
     clock = ManualClock()
 
@@ -133,7 +133,7 @@ def build_node(
     prober = prober or FakeProber()
     log = EventLog(configure_logging("CRITICAL"))
 
-    store = StateStore(config.state.db_path, memory_fallback=True)
+    store = StateStore(config.state.db_path)
     store.initialize(config.node_id, config.common_fingerprint())
 
     idiscovery = IpDiscovery(

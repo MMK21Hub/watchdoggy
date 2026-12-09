@@ -7,7 +7,7 @@ from typing import Any
 
 from .clock import Clock, utc_iso
 from .cloudflare import CloudflareClient, CloudflareError, RecordChange
-from .config import Config, Secrets
+from .config import Config, RecordSpec, Secrets
 from .ipdiscovery import IpDiscovery
 from .logging_utils import EventLog
 from .models import (
@@ -183,6 +183,53 @@ class Engine:
         """Public wrapper used by the daemon for standby address refresh."""
         self._record_observation(observation)
 
+    # -- desired DNS state ---------------------------------------------
+    def _node_addresses(self, node_id: str) -> tuple[str | None, str | None]:
+        """Best-known public addresses for a node.
+
+        Uses this node's state for the local node and the last received peer
+        heartbeat for the peer. A pinned domain keeps its last-known address
+        even if that node is currently down (``None`` when never observed).
+        """
+        if node_id == self.config.node_id:
+            state = self.state
+            return state.ipv4, state.ipv6
+        heartbeat = self.heartbeats.view.heartbeat
+        if heartbeat is not None and heartbeat.node_id == node_id:
+            return heartbeat.ipv4, heartbeat.ipv6
+        return None, None
+
+    def _desired_content(
+        self, spec: RecordSpec, *, ipv4: str | None, ipv6: str | None
+    ) -> str | None:
+        """The address a record should hold, given this node is taking the primary role.
+
+        ``valid_nodes`` restricts which node may serve the name:
+        - ``None`` (no restriction): this node serves it, so it takes our fresh
+          ``ipv4``/``ipv6`` — normal failover.
+        - a set including this node: same, this node may serve it.
+        - a set excluding this node: the name is pinned elsewhere, so it keeps
+          that node's last-known address (``None`` if never observed → untouched).
+        """
+        allowed = spec.valid_nodes
+        if allowed is None or self.config.node_id in allowed:
+            return ipv4 if spec.type == "A" else ipv6
+        for node_id in allowed:
+            node_v4, node_v6 = self._node_addresses(node_id)
+            content = node_v4 if spec.type == "A" else node_v6
+            if content is not None:
+                return content
+        return None
+
+    def _desired_records(
+        self, *, ipv4: str | None, ipv6: str | None
+    ) -> dict[str, str | None]:
+        """Map every managed record key to the address it should hold."""
+        return {
+            spec.key: self._desired_content(spec, ipv4=ipv4, ipv6=ipv6)
+            for spec in self.config.cloudflare.records
+        }
+
     # -- DDNS ----------------------------------------------------------
     def ddns_cycle(self) -> DnsVerification:
         """Primary-only routine DDNS. No API mutation when records match."""
@@ -200,7 +247,8 @@ class Engine:
 
         try:
             resolved = self.cloudflare.preflight()
-            changes = self.cloudflare.plan(observation.ipv4, observation.ipv6, resolved)
+            desired = self._desired_records(ipv4=observation.ipv4, ipv6=observation.ipv6)
+            changes = self.cloudflare.plan(desired, resolved)
         except CloudflareError as exc:
             detail = f"DDNS preflight/plan failed: {exc}"
             self.log.error("ddns_error", detail=detail)
@@ -384,7 +432,8 @@ class Engine:
             # before any mutation leaves us in the prior role (abort, stay standby).
             try:
                 resolved = self.cloudflare.preflight()
-                changes = self.cloudflare.plan(ipv4, ipv6, resolved)
+                desired = self._desired_records(ipv4=ipv4, ipv6=ipv6)
+                changes = self.cloudflare.plan(desired, resolved)
             except CloudflareError as exc:
                 detail = f"transfer blocked, cloudflare unavailable before mutation: {exc}"
                 self.log.error("transfer_cloudflare_unavailable", error=str(exc))
@@ -411,16 +460,20 @@ class Engine:
         if transition.desired_ipv4 is None or transition.desired_ipv6 is None:
             return ActionResult(False, "transfer has no desired addresses")
 
+        # Desired state is computed offline so the abort check below is exact.
+        desired = self._desired_records(
+            ipv4=transition.desired_ipv4, ipv6=transition.desired_ipv6
+        )
+        plannable = sum(1 for value in desired.values() if value is not None)
+
         # Re-plan from current state; a resumed transfer must converge forward.
         try:
             resolved = self.cloudflare.preflight()
-            changes = self.cloudflare.plan(transition.desired_ipv4, transition.desired_ipv6, resolved)
+            changes = self.cloudflare.plan(desired, resolved)
         except CloudflareError as exc:
             # A resumed transfer (some records already applied forward) must keep
             # TAKING_OVER and retry; a fresh attempt has not mutated anything yet.
-            if transition.pending_records and len(transition.pending_records) == len(
-                self.config.cloudflare.records
-            ):
+            if transition.pending_records and len(transition.pending_records) == plannable:
                 self.log.error("transfer_cloudflare_unavailable", error=str(exc))
                 self._set_role(Role.STANDBY, reason="transfer-aborted-pre-mutation", transition=TransferProgress())
                 return ActionResult(False, f"transfer aborted: cloudflare unavailable before mutation: {exc}")
@@ -456,7 +509,8 @@ class Engine:
     def _confirm_all_records(self, ipv4: str, ipv6: str) -> DnsVerification:
         try:
             resolved = self.cloudflare.preflight()
-            changes = self.cloudflare.plan(ipv4, ipv6, resolved)
+            desired = self._desired_records(ipv4=ipv4, ipv6=ipv6)
+            changes = self.cloudflare.plan(desired, resolved)
         except CloudflareError as exc:
             return DnsVerification(False, f"final verification failed: {exc}", utc_iso(self.clock.utcnow()))
         if changes:
@@ -608,8 +662,18 @@ class Engine:
         peer_addrs = {(peer_hb.ipv4 or "").lower(), (peer_hb.ipv6 or "").lower()}
         local_state = self.state
         local_addrs = {(local_state.ipv4 or "").lower(), (local_state.ipv6 or "").lower()}
-        records = [r for r in resolved.values() if r.name in {s.name for s in self.config.cloudflare.records}]
+        # Records pinned to a single node by design say nothing about who owns
+        # the shared ingress; only unrestricted (failover) records are evidence.
+        shared_names = {
+            s.name for s in self.config.cloudflare.records if s.valid_nodes is None
+        }
+        records = [r for r in resolved.values() if r.name in shared_names]
         contents = {r.content.lower() for r in records}
+        if not contents:
+            # Every managed record is pinned; ownership cannot be inferred here.
+            self.log.warning("dual_primary_all_records_pinned", action="require-operator")
+            self._set_role(Role.CONFLICT, reason="dual-primary:all-records-pinned")
+            return
         if contents and contents.issubset(peer_addrs):
             self.log.warning("dual_primary_peer_owns_dns", action="demote-self")
             self._set_role(Role.STANDBY, reason="dual-primary:peer-owns-dns")

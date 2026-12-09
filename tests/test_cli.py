@@ -18,7 +18,11 @@ def test_cli_status_and_preflight_exit_codes(tmp_path):
     config_path, secrets_path = write_config(tmp_path)
     # status on a fresh node works without network (reads local state only).
     result = subprocess.run(
-        [sys.executable, "-m", "watchdoggy", "status", "-c", str(config_path), "--secrets", str(secrets_path), "--json"],
+        [
+            sys.executable, "-m", "watchdoggy", "status",
+            "-c", str(config_path), "--secrets", str(secrets_path),
+            "--node", "surrey", "--json",
+        ],
         capture_output=True,
         text=True,
         env=_env(),
@@ -29,6 +33,43 @@ def test_cli_status_and_preflight_exit_codes(tmp_path):
     payload = json.loads(result.stdout)
     assert payload["node_id"] == "surrey"
     assert payload["role"] == "UNINITIALISED"
+
+
+def test_cli_autodetect_by_fqdn(tmp_path):
+    import socket
+
+    config_path, secrets_path = write_config(tmp_path)
+    fqdn = socket.getfqdn().lower()
+    # Point the surrey node's fqdn at this machine's actual FQDN.
+    text = config_path.read_text()
+    text = text.replace('fqdn: "surrey.test"', f'fqdn: "{fqdn}"')
+    config_path.write_text(text)
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "status", "-c", str(config_path),
+         "--secrets", str(secrets_path), "--json"],
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["node_id"] == "surrey"
+
+
+def test_cli_unknown_node_is_config_error(tmp_path):
+    config_path, secrets_path = write_config(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "status", "-c", str(config_path),
+         "--secrets", str(secrets_path), "--node", "nowhere"],
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "configuration error" in result.stderr
 
 
 def test_cli_missing_config_is_usage_error(tmp_path):

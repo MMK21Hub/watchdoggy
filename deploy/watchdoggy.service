@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=watchdoggy
 Group=watchdoggy
-# The Cloudflare token and peer secret come from this root-owned env file.
+# The Cloudflare token, peer secret and per-host WATCHDOGGY_NODE come from this
+# root-owned env file (e.g. WATCHDOGGY_NODE=surrey). The same config file and
+# unit are deployed to both hosts; the node is selected by that variable.
 EnvironmentFile=/etc/watchdoggy/watchdoggy.env
 ExecStart=/opt/watchdoggy/.venv/bin/watchdoggy run --config /etc/watchdoggy/config.yaml
 Restart=on-failure

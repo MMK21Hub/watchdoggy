@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,9 @@ class RecordSpec:
     name: str
     type: str
     proxied: bool = False
+    # Nodes this name is allowed to resolve to. None means "no restriction"
+    # (any node may serve it, i.e. normal active/standby failover).
+    valid_nodes: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.type not in ("A", "AAAA"):
@@ -38,29 +42,71 @@ class RecordSpec:
 
 
 @dataclass(frozen=True)
-class DdnsConfig:
-    """Operator-facing DDNS inputs: a plain list of domains in the single zone.
+class DomainSpec:
+    """One managed domain, optionally overriding global family/proxy defaults.
 
-    Every domain gets an A and/or AAAA record (both enabled by default). The
-    records are derived and handed to CloudflareConfig; all global options live
-    under ``cloudflare`` (e.g. ``proxied``).
+    A plain string entry inherits every global default. An object entry may set
+    ``a``/``aaaa``/``proxied`` and ``valid_nodes`` (the nodes this name may
+    resolve to; a single node pins it to that node).
     """
 
-    domains: tuple[str, ...] = ()
+    domain: str
+    a: bool | None = None
+    aaaa: bool | None = None
+    proxied: bool | None = None
+    valid_nodes: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.domain:
+            raise ConfigError("ddns domain entry requires a non-empty domain")
+        if "*" in self.domain:
+            raise ConfigError(f"ddns domain {self.domain}: wildcards are not supported")
+
+
+@dataclass(frozen=True)
+class DdnsConfig:
+    """Operator-facing DDNS inputs: a list of domains in the single zone.
+
+    Global family/proxy defaults live here (``a``/``aaaa``) and under
+    ``cloudflare`` (``proxied``); per-domain entries may override them.
+    """
+
+    domains: tuple[DomainSpec, ...] = ()
     a: bool = True
     aaaa: bool = True
 
-    def build_records(self, *, proxied: bool) -> tuple[RecordSpec, ...]:
+    def build_records(
+        self, *, global_proxied: bool, node_ids: Mapping[str, Any]
+    ) -> tuple[RecordSpec, ...]:
         if not self.domains:
             raise ConfigError("ddns.domains must be a non-empty list")
-        if not self.a and not self.aaaa:
-            raise ConfigError("ddns: at least one of a/aaaa must be enabled")
         records: list[RecordSpec] = []
-        for domain in self.domains:
-            if self.a:
-                records.append(RecordSpec(name=domain, type="A", proxied=proxied))
-            if self.aaaa:
-                records.append(RecordSpec(name=domain, type="AAAA", proxied=proxied))
+        for spec in self.domains:
+            a = self.a if spec.a is None else spec.a
+            aaaa = self.aaaa if spec.aaaa is None else spec.aaaa
+            proxied = global_proxied if spec.proxied is None else spec.proxied
+            if not a and not aaaa:
+                raise ConfigError(f"ddns domain {spec.domain}: both a and aaaa are disabled")
+            valid = spec.valid_nodes
+            # An empty valid_nodes list is the same as "no restriction", and a
+            # list that covers every node is the default failover behaviour too.
+            if valid is not None:
+                for node_id in valid:
+                    if node_id not in node_ids:
+                        raise ConfigError(
+                            f"ddns domain {spec.domain}: valid_nodes entry {node_id!r} "
+                            "is not a configured node"
+                        )
+                if not valid or set(valid) >= set(node_ids):
+                    valid = None
+            if a:
+                records.append(
+                    RecordSpec(name=spec.domain, type="A", proxied=proxied, valid_nodes=valid)
+                )
+            if aaaa:
+                records.append(
+                    RecordSpec(name=spec.domain, type="AAAA", proxied=proxied, valid_nodes=valid)
+                )
         return tuple(records)
 
 
@@ -120,7 +166,24 @@ class ApiConfig:
 @dataclass(frozen=True)
 class StateConfig:
     db_path: Path = Path("state.db")
-    memory_fallback: bool = True
+
+
+@dataclass(frozen=True)
+class NodeSettings:
+    """Per-node site-specific settings parsed from the ``nodes`` map."""
+
+    node_id: str
+    site: str
+    fqdn: str
+    api_bind: str
+    api_port: int
+    advertise: str
+    caddy_health_url: str
+    caddy_expected_status: int
+    internet_check_urls: tuple[str, ...]
+    local_timeout_seconds: float
+    db_path: Path
+    peer_url: str | None
 
 
 @dataclass(frozen=True)
@@ -135,32 +198,31 @@ class Config:
     ip_discovery: IpDiscoveryConfig
     local: LocalChecksConfig
     state: StateConfig
+    nodes: Mapping[str, NodeSettings]
     log_level: str = "INFO"
 
     def common_fingerprint(self) -> str:
         """Stable hash of behaviour that must match across peers.
 
         Site-specific credentials and endpoints (tokens, peer URL, Caddy URL,
-        echo service URLs) are deliberately excluded.
+        echo service URLs, api bindings, state paths) are deliberately excluded,
+        so the two nodes' fingerprints match by construction when they share
+        this file.
         """
         canonical = {
-            "version": 2,
+            "version": 3,
             "records": sorted(
                 [
                     {
                         "name": r.name.lower(),
                         "type": r.type,
                         "proxied": bool(r.proxied),
+                        "valid_nodes": sorted(r.valid_nodes) if r.valid_nodes else None,
                     }
                     for r in self.cloudflare.records
                 ],
                 key=lambda item: (item["name"], item["type"]),
             ),
-            "ddns": {
-                "domains": sorted(d.lower() for d in self.ddns.domains),
-                "a": self.ddns.a,
-                "aaaa": self.ddns.aaaa,
-            },
             "ttl_seconds": self.cloudflare.ttl_seconds,
             "health": {
                 "url": self.monitoring.health_url,
@@ -219,11 +281,128 @@ def _section(doc: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     return value
 
 
+def _as_mapping(value: Any, where: str) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{where} must be a mapping")
+    return value
+
+
+def _parse_domain(index: int, item: Any) -> DomainSpec:
+    where = f"ddns.domains[{index}]"
+    if isinstance(item, str):
+        if not item.strip():
+            raise ConfigError(f"{where} must be a non-empty domain string")
+        return DomainSpec(domain=item.strip().strip(".").lower())
+    if not isinstance(item, Mapping):
+        raise ConfigError(f"{where} must be a string or a mapping")
+    domain = str(_require(item, "domain", where)).strip().strip(".").lower()
+    valid_nodes_raw = item.get("valid_nodes")
+    valid_nodes: tuple[str, ...] | None = None
+    if valid_nodes_raw is not None:
+        if isinstance(valid_nodes_raw, str):
+            valid_nodes = (valid_nodes_raw.strip(),)
+        elif isinstance(valid_nodes_raw, (list, tuple)):
+            valid_nodes = tuple(str(v).strip() for v in valid_nodes_raw if str(v).strip())
+        else:
+            raise ConfigError(f"{where}.valid_nodes must be a list of node ids")
+    return DomainSpec(
+        domain=domain,
+        a=_opt_bool(item.get("a"), f"{where}.a"),
+        aaaa=_opt_bool(item.get("aaaa"), f"{where}.aaaa"),
+        proxied=_opt_bool(item.get("proxied"), f"{where}.proxied"),
+        valid_nodes=valid_nodes,
+    )
+
+
+def _opt_bool(value: Any, where: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where} must be a boolean")
+    return value
+
+
+def _opt_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_node(
+    node_id: str, doc: Mapping[str, Any], shared_local: Mapping[str, Any]
+) -> NodeSettings:
+    where = f"nodes.{node_id}"
+    api_doc = _as_mapping(doc.get("api"), f"{where}.api")
+    api_bind = str(api_doc.get("bind", "127.0.0.1")).strip()
+    api_port = int(api_doc.get("port", 8787))
+    advertise = str(doc.get("advertise") or "").strip().rstrip("/")
+    if not advertise:
+        advertise = f"http://{api_bind}:{api_port}"
+
+    local_doc = {**shared_local, **_as_mapping(doc.get("local"), f"{where}.local")}
+    caddy_health_url = str(local_doc.get("caddy_health_url", "http://127.0.0.1:2019/config/"))
+    caddy_status = int(local_doc.get("caddy_expected_status", 200))
+    internet_urls = _str_tuple(
+        local_doc.get("internet_check_urls"), f"{where}.local.internet_check_urls"
+    )
+    local_timeout = float(local_doc.get("timeout_seconds", 5))
+
+    state_doc = _as_mapping(doc.get("state"), f"{where}.state")
+    db_path = Path(str(state_doc.get("db_path", f"{node_id}.db"))).expanduser()
+
+    return NodeSettings(
+        node_id=node_id,
+        site=str(doc.get("site") or node_id).strip(),
+        fqdn=(_opt_str(doc.get("fqdn")) or "").lower(),
+        api_bind=api_bind,
+        api_port=api_port,
+        advertise=advertise,
+        caddy_health_url=caddy_health_url,
+        caddy_expected_status=caddy_status,
+        internet_check_urls=internet_urls,
+        local_timeout_seconds=local_timeout,
+        db_path=db_path,
+        peer_url=_opt_str(doc.get("peer_url")),
+    )
+
+
+def _local_fqdn(hostname: str | None) -> str:
+    if hostname:
+        return hostname.strip().lower()
+    try:
+        return socket.getfqdn().strip().lower()
+    except OSError:
+        return ""
+
+
+def _detect_node(nodes: Mapping[str, NodeSettings], hostname: str | None) -> str:
+    fqdn = _local_fqdn(hostname)
+    if not fqdn:
+        raise ConfigError("could not determine this host's FQDN; pass --node")
+    matches = [
+        node_id for node_id, settings in nodes.items() if settings.fqdn and settings.fqdn == fqdn
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ConfigError(
+            f"this host's FQDN {fqdn!r} matches no node; pass --node or set nodes.*.fqdn"
+        )
+    raise ConfigError(
+        f"this host's FQDN {fqdn!r} matches multiple nodes {sorted(matches)}; pass --node"
+    )
+
+
 def load_config(
     path: str | Path,
     *,
+    node: str | None = None,
     secrets_path: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
+    hostname: str | None = None,
 ) -> tuple[Config, Secrets]:
     environ = os.environ if environ is None else environ
     config_path = Path(path)
@@ -238,44 +417,49 @@ def load_config(
     if not isinstance(doc, Mapping):
         raise ConfigError("top level of config must be a mapping")
 
-    node = _section(doc, "node")
-    node_id = str(_require(node, "id", "node")).strip()
-    site = str(node.get("site") or node_id).strip()
-    if not node_id or not site:
-        raise ConfigError("node.id and node.site must be non-empty")
+    nodes_doc = _section(doc, "nodes")
+    if not isinstance(nodes_doc, Mapping) or not nodes_doc:
+        raise ConfigError("nodes must be a non-empty mapping of node_id -> settings")
+    shared_local = _section(doc, "local")
+    nodes: dict[str, NodeSettings] = {}
+    for node_id, node_doc in nodes_doc.items():
+        if not isinstance(node_doc, Mapping):
+            raise ConfigError(f"nodes.{node_id} must be a mapping")
+        nodes[str(node_id)] = _parse_node(str(node_id), node_doc, shared_local)
+    if len(nodes) != 2:
+        raise ConfigError("exactly two nodes must be configured (active/standby pair)")
 
-    api_doc = _section(doc, "api")
-    api = ApiConfig(
-        bind=str(api_doc.get("bind", "127.0.0.1")),
-        port=int(api_doc.get("port", 8787)),
-    )
+    selected_id = node.strip() if node else _detect_node(nodes, hostname)
+    if selected_id not in nodes:
+        raise ConfigError(f"node {selected_id!r} is not defined under nodes")
+    selected = nodes[selected_id]
+    peer_ids = [nid for nid in nodes if nid != selected_id]
+    peer_id = peer_ids[0]
+    peer_node = nodes[peer_id]
+    peer_url = selected.peer_url or peer_node.advertise
 
     peer_doc = _section(doc, "peer")
     peer = PeerConfig(
-        node_id=str(peer_doc.get("node_id", "")).strip(),
-        base_url=str(peer_doc.get("base_url", "")).strip().rstrip("/"),
+        node_id=peer_id,
+        base_url=peer_url.rstrip("/"),
         heartbeat_interval_seconds=float(peer_doc.get("heartbeat_interval_seconds", 10)),
         request_timeout_seconds=float(peer_doc.get("request_timeout_seconds", 5)),
         max_clock_skew_seconds=float(peer_doc.get("max_clock_skew_seconds", 120)),
     )
-    if not peer.node_id:
-        raise ConfigError("peer.node_id is required")
-    if peer.node_id == node_id:
-        raise ConfigError("peer.node_id must differ from node.id")
+    api = ApiConfig(bind=selected.api_bind, port=selected.api_port)
 
     ddns_doc = _section(doc, "ddns")
-    domains_raw = ddns_doc.get("domains") or []
-    domains: list[str] = []
-    for index, item in enumerate(domains_raw if isinstance(domains_raw, list) else []):
-        if not isinstance(item, str) or not item.strip():
-            raise ConfigError(f"ddns.domains[{index}] must be a non-empty string")
-        domains.append(item.strip().strip(".").lower())
-    if not isinstance(domains_raw, list) or not domains:
-        raise ConfigError("ddns.domains must be a non-empty list of domain names")
-    if len(set(domains)) != len(domains):
-        raise ConfigError("ddns.domains contains duplicate entries")
+    domains_raw = ddns_doc.get("domains")
+    if not isinstance(domains_raw, list) or not domains_raw:
+        raise ConfigError("ddns.domains must be a non-empty list")
+    domains = tuple(_parse_domain(index, item) for index, item in enumerate(domains_raw))
+    seen: set[str] = set()
+    for spec in domains:
+        if spec.domain in seen:
+            raise ConfigError(f"ddns.domains contains duplicate entry {spec.domain}")
+        seen.add(spec.domain)
     ddns = DdnsConfig(
-        domains=tuple(domains),
+        domains=domains,
         a=bool(ddns_doc.get("a", True)),
         aaaa=bool(ddns_doc.get("aaaa", True)),
     )
@@ -283,14 +467,16 @@ def load_config(
     cf_doc = _section(doc, "cloudflare")
     zone_id = str(_require(cf_doc, "zone_id", "cloudflare")).strip()
     proxied = bool(cf_doc.get("proxied", False))
-    records = ddns.build_records(proxied=proxied)
+    records = ddns.build_records(global_proxied=proxied, node_ids=nodes)
     cloudflare = CloudflareConfig(
         token_env=str(cf_doc.get("token_env", "CF_API_TOKEN")),
         zone_id=zone_id,
         records=records,
         ttl_seconds=int(cf_doc.get("ttl_seconds", 60)),
         proxied=proxied,
-        api_base_url=str(cf_doc.get("api_base_url", "https://api.cloudflare.com/client/v4")).rstrip("/"),
+        api_base_url=str(cf_doc.get("api_base_url", "https://api.cloudflare.com/client/v4")).rstrip(
+            "/"
+        ),
         max_attempts=int(cf_doc.get("max_attempts", 8)),
     )
     if cloudflare.ttl_seconds < 1:
@@ -304,7 +490,9 @@ def load_config(
         health_expected_status=int(mon_doc.get("health_expected_status", 200)),
         http_timeout_seconds=float(mon_doc.get("http_timeout_seconds", 5)),
         icmp_timeout_seconds=float(mon_doc.get("icmp_timeout_seconds", 2)),
-        inbound_heartbeat_timeout_seconds=float(mon_doc.get("inbound_heartbeat_timeout_seconds", 60)),
+        inbound_heartbeat_timeout_seconds=float(
+            mon_doc.get("inbound_heartbeat_timeout_seconds", 60)
+        ),
         sample_success_logs_every=int(mon_doc.get("sample_success_logs_every", 20)),
     )
     if monitoring.interval_seconds <= 0 or monitoring.failure_window_seconds <= 0:
@@ -323,21 +511,15 @@ def load_config(
     if len(ip_discovery.ipv6_services) < 2:
         raise ConfigError("ip_discovery.ipv6_services requires at least two services")
 
-    local_doc = _section(doc, "local")
+    if not selected.internet_check_urls:
+        raise ConfigError(f"nodes.{selected_id}.local.internet_check_urls must not be empty")
     local = LocalChecksConfig(
-        caddy_health_url=str(local_doc.get("caddy_health_url", "http://127.0.0.1:2019/config/")),
-        caddy_expected_status=int(local_doc.get("caddy_expected_status", 200)),
-        internet_check_urls=_str_tuple(local_doc.get("internet_check_urls"), "local.internet_check_urls"),
-        timeout_seconds=float(local_doc.get("timeout_seconds", 5)),
+        caddy_health_url=selected.caddy_health_url,
+        caddy_expected_status=selected.caddy_expected_status,
+        internet_check_urls=selected.internet_check_urls,
+        timeout_seconds=selected.local_timeout_seconds,
     )
-    if not local.internet_check_urls:
-        raise ConfigError("local.internet_check_urls must not be empty")
-
-    state_doc = _section(doc, "state")
-    state = StateConfig(
-        db_path=Path(str(state_doc.get("db_path", "state.db"))).expanduser(),
-        memory_fallback=bool(state_doc.get("memory_fallback", True)),
-    )
+    state = StateConfig(db_path=selected.db_path)
 
     logging_doc = _section(doc, "logging")
     log_level = str(logging_doc.get("level", "INFO")).upper()
@@ -345,8 +527,8 @@ def load_config(
         raise ConfigError(f"unknown logging.level {log_level!r}")
 
     config = Config(
-        node_id=node_id,
-        site=site,
+        node_id=selected_id,
+        site=selected.site,
         api=api,
         peer=peer,
         ddns=ddns,
@@ -355,6 +537,7 @@ def load_config(
         ip_discovery=ip_discovery,
         local=local,
         state=state,
+        nodes=nodes,
         log_level=log_level,
     )
 
@@ -378,7 +561,9 @@ def load_config(
             f"Cloudflare token missing: set ${cloudflare.token_env} or secrets.cloudflare_token"
         )
     if not peer_secret:
-        raise ConfigError("peer shared secret missing: set $WATCHDOGGY_PEER_SECRET or secrets.peer_shared_secret")
+        raise ConfigError(
+            "peer shared secret missing: set $WATCHDOGGY_PEER_SECRET or secrets.peer_shared_secret"
+        )
     if len(str(peer_secret)) < 16:
         raise ConfigError("peer shared secret must be at least 16 characters")
 

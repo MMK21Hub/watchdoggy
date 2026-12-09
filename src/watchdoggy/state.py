@@ -99,9 +99,8 @@ class StateStore:
     the latest snapshot.
     """
 
-    def __init__(self, path: Path, *, memory_fallback: bool = True) -> None:
+    def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._memory_fallback = memory_fallback
         self._conn: sqlite3.Connection | None = None
         self._snapshot: StoredState | None = None
         # The peer API serves requests on other threads and persists heartbeat
@@ -183,7 +182,7 @@ class StateStore:
     def load(self) -> StoredState:
         with self._lock:
             if self._snapshot is None:
-                if self._needs_recovery and self._memory_fallback:
+                if self._needs_recovery:
                     snapshot = StoredState(node_id="", role=Role.UNINITIALISED)
                     self._snapshot = snapshot
                     return snapshot.copy()
@@ -293,8 +292,6 @@ class StateStore:
                 conn.execute("ALTER TABLE state ADD COLUMN last_check_json TEXT NOT NULL DEFAULT ''")
             self._conn = conn
         except (sqlite3.Error, OSError) as exc:
-            if not self._memory_fallback:
-                raise StateError(f"cannot open state database {self._path}: {exc}") from exc
             self._enter_degraded(f"cannot open state database {self._path}: {exc}")
             # If the file exists but cannot be read as SQLite, it is corrupt and
             # must never be treated as a fresh node.
@@ -317,8 +314,6 @@ class StateStore:
         except sqlite3.Error as exc:
             self._needs_recovery = True
             self._last_error = f"cannot read state database: {exc}"
-            if not self._memory_fallback:
-                raise StateError(f"cannot read state database: {exc}") from exc
             self._enter_degraded(f"cannot read state database: {exc}")
             return None
         if row is None:

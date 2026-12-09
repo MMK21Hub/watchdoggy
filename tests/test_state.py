@@ -88,7 +88,7 @@ def test_unopenable_database_is_in_memory_and_inert(tmp_path):
     # A directory where a file is expected makes sqlite fail to open.
     bogus = tmp_path / "notafile"
     bogus.mkdir()
-    store = StateStore(bogus, memory_fallback=True)
+    store = StateStore(bogus)
     store.initialize("surrey", "fp")
     assert store.degraded
     assert store.in_memory_only
@@ -98,7 +98,7 @@ def test_unopenable_database_is_in_memory_and_inert(tmp_path):
 def test_corrupt_database_requires_operator_recovery(tmp_path):
     path = tmp_path / "corrupt.db"
     path.write_bytes(b"this is not a sqlite database at all" * 100)
-    store = StateStore(path, memory_fallback=True)
+    store = StateStore(path)
     store.initialize("surrey", "fp")
     # Corruption must never be guessed as fresh/primary.
     assert store.needs_operator_recovery

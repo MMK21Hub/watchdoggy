@@ -163,16 +163,16 @@ def _build_cluster_node(
         failure_window=failure_window,
         interval=interval,
         inbound_timeout=inbound_timeout,
-        peer_base_url=f"http://127.0.0.1:{peer_port}",
+        advertise={"surrey": "http://127.0.0.1:9", "lboro": "http://127.0.0.1:9"},
         api_port=api_port,
     )
     config, secrets = load_config(
-        config_path, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
+        config_path, node=node_id, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
     )
     log = EventLog(configure_logging("CRITICAL"))
     http = world.http_for(node_id)
     prober = world.prober_for(node_id, http)
-    store = StateStore(config.state.db_path, memory_fallback=True)
+    store = StateStore(config.state.db_path)
     store.initialize(config.node_id, config.common_fingerprint())
 
     idiscovery = IpDiscovery(

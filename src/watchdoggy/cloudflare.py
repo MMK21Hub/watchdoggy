@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -160,15 +161,20 @@ class CloudflareClient:
         return resolved
 
     def plan(
-        self, desired_ipv4: str | None, desired_ipv6: str | None, resolved: dict[str, RemoteRecord] | None = None
+        self, desired: Mapping[str, str | None], resolved: dict[str, RemoteRecord] | None = None
     ) -> list[RecordChange]:
-        """Compute needed changes without mutating anything."""
+        """Compute needed changes without mutating anything.
+
+        ``desired`` maps record key ("name/type") to the address it should hold.
+        A ``None`` value means the desired address is not currently known (e.g. a
+        domain pinned to an offline peer); that record is left untouched.
+        """
         resolved = resolved if resolved is not None else self.preflight()
         plan: list[RecordChange] = []
         for spec in self._config.records:
-            content = desired_ipv4 if spec.type == "A" else desired_ipv6
+            content = desired.get(spec.key)
             if content is None:
-                raise CloudflareError(f"no validated address for {spec.key}")
+                continue
             record = resolved[spec.key]
             if record.matches(spec, content, self._config.ttl_seconds):
                 continue

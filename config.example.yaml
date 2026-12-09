@@ -1,44 +1,77 @@
 # Watchdoggy configuration (YAML).
 #
-# One file per site. Keep everything except site-specific endpoints/credentials
-# identical between sites: the common-config fingerprint covers managed domains,
-# health policy, timing and failover behaviour.
+# A single file describes both sites. Deploy the same bytes to each host and
+# select the node at runtime with `--node <id>` (or let it auto-detect by
+# matching the host's FQDN against nodes.*.fqdn). Sharing one file paints the
+# common config identically on both nodes, so the common-config fingerprint
+# matches by construction.
 #
 # Secrets do NOT belong in this file. Supply the Cloudflare token via the env
 # var named by `cloudflare.token_env` (or secrets.yaml), and the peer shared
 # secret via $WATCHDOGGY_PEER_SECRET (or secrets.yaml).
 
-node:
-  id: surrey              # stable unique id for this node
-  site: Surrey            # human-readable site name
-
-# Peer API. Bind only to the Tailscale interface address so it is unreachable
-# from the public internet.
-api:
-  bind: 100.64.0.1
-  port: 8787
+nodes:
+  surrey:
+    site: Surrey
+    # Used by --node auto-detection: matched against this host's FQDN
+    # (`hostname -f`). Set WATCHDOGGY_NODE / --node instead to skip detection.
+    fqdn: surrey.tailnet.ts.net
+    # Peer API binding. Bind to the Tailscale interface so it is not public.
+    api: { bind: 100.64.0.1, port: 8787 }
+    # URL the other node uses to reach this one (over Tailscale).
+    # Defaults to http://<api.bind>:<api.port> when omitted.
+    advertise: http://100.64.0.1:8787
+    local:
+      caddy_health_url: http://127.0.0.1:2019/config/ # Caddy admin API
+      caddy_expected_status: 200
+      internet_check_urls:
+        - https://www.cloudflare.com/cdn-cgi/trace
+        - https://api.ipify.org
+      timeout_seconds: 5
+    state:
+      db_path: /var/lib/watchdoggy/state.db
+  lboro:
+    site: Lboro
+    fqdn: lboro.tailnet.ts.net
+    api: { bind: 100.64.0.3, port: 8787 }
+    advertise: http://100.64.0.3:8787
+    local:
+      caddy_health_url: http://127.0.0.1:2019/config/
+      caddy_expected_status: 200
+      internet_check_urls:
+        - https://www.cloudflare.com/cdn-cgi/trace
+        - https://api.ipify.org
+      timeout_seconds: 5
+    state:
+      db_path: /var/lib/watchdoggy/state.db
 
 peer:
-  node_id: lboro                       # the other node's id
-  base_url: http://100.64.0.2:8787     # the other node's Tailscale API URL
   heartbeat_interval_seconds: 10
   request_timeout_seconds: 5
   max_clock_skew_seconds: 120
 
 # Add a domain by adding one line. Each domain gets an A and/or AAAA record
-# (both enabled by default). All managed domains live in the single zone below.
+# (both enabled by default). Every domain is in the single zone below.
+#
+# A domain may instead be an object to override the global defaults and/or
+# restrict which nodes may serve it with `valid_nodes`. Listing a single node
+# pins the name to that node (it keeps that node's address even when it is
+# down). Omitting valid_nodes, or listing every node, is normal failover.
+#   - {domain: lboro-app.example.com, valid_nodes: [lboro]}
+#   - {domain: api.example.com, proxied: true, aaaa: false}
 ddns:
   domains:
     - ingress.example.com
     - www.example.com
-    # - another.example.com
+    - { domain: lboro-app.example.com, valid_nodes: [lboro] }
+    - { domain: surrey-app.example.com, valid_nodes: [surrey] }
   a: true
   aaaa: true
 
 # Global DNS record options. Cloudflare zone/token and TTL live here; `proxied`
 # defaults to false (DNS-only, so the health URL reaches Caddy directly).
 cloudflare:
-  token_env: CF_API_TOKEN      # env var holding the zone-scoped DNS token
+  token_env: CF_API_TOKEN # env var holding the zone-scoped DNS token
   zone_id: 0123456789abcdef0123456789abcdef
   ttl_seconds: 60
   proxied: false
@@ -59,24 +92,13 @@ monitoring:
 ip_discovery:
   # At least two services per family; all successful answers must agree.
   ipv4_services:
-    - https://api.ipify.org
+    - https://ip.notable.app
+    - https://ipv4.myip.wtf/text
     - https://ipv4.icanhazip.com
   ipv6_services:
     - https://api64.ipify.org
     - https://ipv6.icanhazip.com
   timeout_seconds: 5
-
-local:
-  caddy_health_url: http://127.0.0.1:2019/config/   # Caddy admin API
-  caddy_expected_status: 200
-  internet_check_urls:
-    - https://www.cloudflare.com/cdn-cgi/trace
-    - https://api.ipify.org
-  timeout_seconds: 5
-
-state:
-  db_path: /var/lib/watchdoggy/state.db
-  memory_fallback: true
 
 logging:
   level: INFO

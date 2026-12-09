@@ -38,6 +38,8 @@ class Runtime:
 def build_runtime(
     config_path: str | Path,
     *,
+    node: str | None = None,
+    hostname: str | None = None,
     secrets_path: str | Path | None = None,
     clock: Clock | None = None,
     http_client: HttpClient | None = None,
@@ -48,13 +50,15 @@ def build_runtime(
     log: EventLog | None = None,
     log_level: str | None = None,
 ) -> Runtime:
-    config, secrets = load_config(config_path, secrets_path=secrets_path)
+    config, secrets = load_config(
+        config_path, node=node, hostname=hostname, secrets_path=secrets_path
+    )
     log = log or EventLog(configure_logging(log_level or config.log_level, clock))
     clock = clock or SystemClock()
     client = http_client or UrllibHttpClient()
     prober = prober or SystemProber(client)
 
-    store = StateStore(config.state.db_path, memory_fallback=config.state.memory_fallback)
+    store = StateStore(config.state.db_path)
     store.initialize(config.node_id, config.common_fingerprint())
 
     idiscovery = IpDiscovery(
