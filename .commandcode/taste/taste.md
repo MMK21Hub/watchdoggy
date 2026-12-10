@@ -1,0 +1,4 @@
+- Prefers to be consulted on significant design decisions: present options with pros/cons and let them choose before implementing (e.g. config layout, naming, runtime node selection). Confidence: 0.9
+- Prefers defensive coding that guards against None/Optional member access and raises informative errors rather than silently falling back (e.g. a passing guard must carry a non-None observation or raise). Confidence: 0.9
+- Prefers configuration to stay simple and flat: minimal nesting, plain lists, few global defaults, and a single shared config file across hosts over duplicated per-host files. Confidence: 0.85
+- Wants every commit to include the bot as co-author (Co-authored-by: CommandCodeBot). Confidence: 0.9
