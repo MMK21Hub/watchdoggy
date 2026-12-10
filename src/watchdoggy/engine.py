@@ -691,7 +691,7 @@ class Engine:
         last_checks = _parse_check_snapshot(state.last_check_json)
         return {
             "node_id": state.node_id,
-            "site": self.config.site,
+            "name": self.config.name,
             "role": str(state.role),
             "transition": state.transition.to_json(),
             "degraded": self.store.degraded,

@@ -9,14 +9,14 @@ from watchdoggy.config import ConfigError, load_config
 BASE = """
 nodes:
   surrey:
-    site: Surrey
+    name: Surrey
     fqdn: "surrey.test"
     api: {bind: 100.64.0.1, port: 8787}
     local:
       internet_check_urls: ["https://i.test"]
     state: {db_path: /tmp/surrey.db}
   lboro:
-    site: Lboro
+    name: Lboro
     fqdn: "lboro.test"
     api: {bind: 100.64.0.2, port: 8787}
     local:
@@ -51,7 +51,7 @@ def _load(tmp_path, body, *, node="surrey", **kw):
 def test_loads_selected_node(tmp_path):
     c, _ = _load(tmp_path, BASE, node="surrey")
     assert c.node_id == "surrey"
-    assert c.site == "Surrey"
+    assert c.name == "Surrey"
     assert c.peer.node_id == "lboro"
     assert c.api.bind == "100.64.0.1"
     assert c.state.db_path.as_posix() == "/tmp/surrey.db"

@@ -173,7 +173,7 @@ class NodeSettings:
     """Per-node site-specific settings parsed from the ``nodes`` map."""
 
     node_id: str
-    site: str
+    name: str
     fqdn: str
     api_bind: str
     api_port: int
@@ -189,7 +189,7 @@ class NodeSettings:
 @dataclass(frozen=True)
 class Config:
     node_id: str
-    site: str
+    name: str
     api: ApiConfig
     peer: PeerConfig
     ddns: DdnsConfig
@@ -355,7 +355,7 @@ def _parse_node(
 
     return NodeSettings(
         node_id=node_id,
-        site=str(doc.get("site") or node_id).strip(),
+        name=str(doc.get("name") or node_id).strip(),
         fqdn=(_opt_str(doc.get("fqdn")) or "").lower(),
         api_bind=api_bind,
         api_port=api_port,
@@ -528,7 +528,7 @@ def load_config(
 
     config = Config(
         node_id=selected_id,
-        site=selected.site,
+        name=selected.name,
         api=api,
         peer=peer,
         ddns=ddns,

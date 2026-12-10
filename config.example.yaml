@@ -12,7 +12,7 @@
 
 nodes:
   surrey:
-    site: Surrey
+    name: Surrey
     # Used by --node auto-detection: matched against this host's FQDN
     # (`hostname -f`). Set WATCHDOGGY_NODE / --node instead to skip detection.
     fqdn: surrey.tailnet.ts.net
@@ -31,7 +31,7 @@ nodes:
     state:
       db_path: /var/lib/watchdoggy/state.db
   lboro:
-    site: Lboro
+    name: Lboro
     fqdn: lboro.tailnet.ts.net
     api: { bind: 100.64.0.3, port: 8787 }
     advertise: http://100.64.0.3:8787

@@ -64,7 +64,7 @@ def write_config(
             textwrap.dedent(
                 f"""
                 {nid}:
-                  site: {nid.title()}
+                  name: {nid.title()}
                   fqdn: "{nid}.test"
                   api: {{bind: 127.0.0.1, port: {port}}}
                   advertise: {adv}

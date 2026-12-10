@@ -85,7 +85,7 @@ def _format_status(status: dict) -> str:
     else:
         checks_line = "no checks recorded yet"
     lines = [
-        f"node:        {status['node_id']} ({status['site']})",
+        f"node:        {status['node_id']} ({status['name']})",
         f"role:        {status['role']}",
         f"degraded:    {status['degraded']}",
         f"addresses:   ipv4={status['ip']['ipv4']} ipv6={status['ip']['ipv6']}",
