@@ -17,10 +17,10 @@ nodes:
     # (`hostname -f`). Set WATCHDOGGY_NODE / --node instead to skip detection.
     fqdn: surrey.tailnet.ts.net
     # Peer API binding. Bind to the Tailscale interface so it is not public.
-    api: { bind: 100.64.0.1, port: 8787 }
+    api: { bind: 100.64.0.1, port: 8999 }
     # URL the other node uses to reach this one (over Tailscale).
     # Defaults to http://<api.bind>:<api.port> when omitted.
-    advertise: http://100.64.0.1:8787
+    advertise: http://100.64.0.1:8999
     local:
       caddy_health_url: http://127.0.0.1:2019/metrics # Caddy admin API; metrics enabled
       caddy_expected_status: 200
@@ -33,8 +33,8 @@ nodes:
   lboro:
     name: Lboro
     fqdn: lboro.tailnet.ts.net
-    api: { bind: 100.64.0.3, port: 8787 }
-    advertise: http://100.64.0.3:8787
+    api: { bind: 100.64.0.3, port: 8999 }
+    advertise: http://100.64.0.3:8999
     local:
       caddy_health_url: http://127.0.0.1:2019/metrics
       caddy_expected_status: 200

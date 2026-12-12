@@ -160,12 +160,12 @@ class PeerConfig:
 @dataclass(frozen=True)
 class ApiConfig:
     bind: str = "127.0.0.1"
-    port: int = 8787
+    port: int = 8999
 
 
 @dataclass(frozen=True)
 class StateConfig:
-    db_path: Path = Path("state.db")
+    db_path: Path = Path("/var/lib/watchdoggy/state.db")
 
 
 @dataclass(frozen=True)
@@ -337,7 +337,7 @@ def _parse_node(
     where = f"nodes.{node_id}"
     api_doc = _as_mapping(doc.get("api"), f"{where}.api")
     api_bind = str(api_doc.get("bind", "127.0.0.1")).strip()
-    api_port = int(api_doc.get("port", 8787))
+    api_port = int(api_doc.get("port", 8999))
     advertise = str(doc.get("advertise") or "").strip().rstrip("/")
     if not advertise:
         advertise = f"http://{api_bind}:{api_port}"
