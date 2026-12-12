@@ -67,6 +67,9 @@ jobs:
           cache-from: type=gha,scope=watchdoggy
           cache-to: type=gha,mode=max,scope=watchdoggy
 
+      - name: Inspect ping file capabilities
+        run: docker run --rm --entrypoint getcap watchdoggy:smoke /usr/bin/ping
+
       - name: Test status and writable SQLite state
         run: |
           docker run --rm --init --network host --read-only \

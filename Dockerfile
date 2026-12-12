@@ -26,7 +26,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:${PYTHON_VERSION}-slim-trixie AS runtime
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates iputils-ping \
+    && apt-get install --yes --no-install-recommends \
+        ca-certificates iputils-ping libcap2-bin \
+    && setcap -v cap_net_raw=ep /usr/bin/ping \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 watchdoggy \
     && useradd --uid 10001 --gid 10001 --no-create-home \
