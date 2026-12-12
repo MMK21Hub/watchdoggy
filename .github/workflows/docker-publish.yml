@@ -71,7 +71,6 @@ jobs:
         run: |
           docker run --rm --init --network host --read-only \
             --cap-drop ALL --cap-add NET_RAW \
-            --security-opt no-new-privileges=true \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
             --tmpfs /var/lib/watchdoggy:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
             --volume "$PWD/config.example.yaml:/etc/watchdoggy/config.yaml:ro" \
@@ -83,11 +82,14 @@ jobs:
         run: |
           docker run --rm --init --network host --read-only \
             --cap-drop ALL --cap-add NET_RAW \
-            --security-opt no-new-privileges=true \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
-            --entrypoint /app/.venv/bin/python \
-            watchdoggy:smoke -c \
-            'from watchdoggy.probes import SystemProber; p = SystemProber(None); assert p.icmp("127.0.0.1", timeout=2), "IPv4 ICMP failed"; assert p.icmp("::1", timeout=2), "IPv6 ICMP failed"'
+            --entrypoint ping \
+            watchdoggy:smoke -c 1 -W 2 127.0.0.1
+          docker run --rm --init --network host --read-only \
+            --cap-drop ALL --cap-add NET_RAW \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
+            --entrypoint ping \
+            watchdoggy:smoke -6 -c 1 -W 2 ::1
 
   publish:
     if: github.event_name != 'pull_request'

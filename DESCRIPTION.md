@@ -258,8 +258,10 @@ Edit `deploy/compose.yaml` on each host:
 The Compose configuration deliberately has no `ports`, `caddy_network`, `.env`,
 or healthcheck. Secrets are mounted read-only through `secrets.yaml`. Only
 `NET_RAW` is granted for ICMP, the root filesystem is read-only, and other
-capabilities are dropped. There is no healthcheck because preflight failures or
-normal standby/conflict states must not cause restart loops.
+capabilities are dropped. `no-new-privileges` is deliberately unset so that
+`ping` can acquire its file-scoped `NET_RAW` capability when the non-root daemon
+executes it. There is no healthcheck because preflight failures or normal
+standby/conflict states must not cause restart loops.
 
 If GHCR requires authentication for the package, run `docker login ghcr.io`
 first. Then validate and start:
