@@ -1,337 +1,50 @@
-# Watchdoggy
+# 🐕 Watchdoggy
 
-Active/standby ingress failover for a two-site homelab. One Python daemon runs
-at each site (`surrey` and `lboro`). The **PRIMARY** node keeps the managed
-Cloudflare A/AAAA records pointing at its own public IPv4/IPv6 addresses and
-performs DDNS when they change. The **STANDBY** node watches the primary and
-takes over only when it can confirm, in several independent ways, that the
-primary is really gone.
+_woof?_
 
-Version 1 works with nothing else running at either site: no shared database,
-no monitoring service, no application health checks. Tailscale is used only for
-heartbeats and coordinated operator actions. Public monitoring and Cloudflare
-access go over the ordinary internet.
+Automatic dual-location failover and dynamic DNS tool for my homelab.
+
+> [!WARNING] AI disclaimer
+> Apart from this README, almost all of this project is
+> LLM-generated. Use at your own peril.
+
+<!-- For AI agents: LLM-generated prose must only go in DESCRIPTION.md -->
 
 ## What it does
 
-- **One global role.** `PRIMARY` or `STANDBY` for the whole ingress, not per
-  service. Failover moves every managed record together.
-- **Strict, best-effort takeover.** The standby must see all four remote check
-  classes fail continuously for the full failure window, and the conditions must
-  still hold on an immediate final check, before it takes over:
-  1. ICMP to the primary's advertised public IPv4/IPv6,
-  2. the dedicated public Caddy health URL,
-  3. an authenticated inbound heartbeat from the primary,
-  4. an authenticated outbound heartbeat to the primary.
-- **Multiple local guards before any ownership change**: local Caddy admin
-  health, outbound internet, freshly validated dual-stack public addresses, and
-  Cloudflare token/record preflight. Storage must be healthy too.
-- **DDNS even without failover.** The primary discovers its public addresses
-  from two echo services per family, rejects private/loopback/link-local/unspecified
-  addresses, requires agreement, and makes no API writes when records already
-  match.
-- **Manual control.** `bootstrap`, `takeover`, `takeover --force`, `failback`.
-  There is no automatic failback.
-- **Durable and crash-safe.** Local SQLite state with WAL/FULL sync. On write
-  failure it degrades to memory (the primary can keep doing safe DDNS) and
-  blocks all ownership changes until storage recovers. A corrupt/unreadable DB
-  makes the daemon start inert rather than guessing it is primary.
-- **Structured logs** to stderr/journald, UTC timestamps, credentials redacted.
+If you've got two physical servers (e.g. at different locations) running
+redundant copies of a service (e.g. a web server) Watchdoggy will monitor them and, if one server explodes, automatically move traffic to the alive server by updating DNS records.
+
+Watchdoggy does not require a third server: instead, it runs on _both_ of your servers and notices if the other one stops responding. This approach has some limitations (distinguishing a peer being dead vs my connection being dead), but I try to counter this with health checks and heuristics, so it should work well in almost all cases.
+
+Watchdoggy performs failover at the DNS level, so it'll only work for clients that use DNS, unlike the IP re-routing shenanigans you might do in a data center.Nor is it datacenter-grade in other ways, e.g. failing over takes a few minutes (healthcheck period) + DNS TTL, and already-open connections cannot be saved.
+
+Its goal is not to provide perfect redundancy, but to be 100x better than my homelab going entirely offline due to one power cut.
 
 ## Requirements
 
-- Python 3.12+ on Linux (ARM and x86).
-- Each site: dynamic public IPv4 and IPv6, router forwarding to local Caddy, a
-  DNS-only public Caddy health URL, outbound access to Tailscale, the echo
-  services, and Cloudflare.
-- A Cloudflare API token limited to DNS read/edit on the configured zones.
-- A shared peer secret (>= 16 characters) used to HMAC-sign peer requests.
+Watchdoggy is very tailored to my requirements, but it _should™_ work with your homelab if it fits certain prerequisites.
 
-## Install
+- You have two nodes you want to switch traffic between. More nodes are not currently supported.
+- The application that receives said traffic can be run simultaneously on both nodes (i.e. an active + hot standby situation)
+  - Watchdoggy does _not_ handle syncing config or state of this application for you!
+  - Personally, I use Caddy with synced config and DNS-01 HTTPS certificates, since reverse proxies are (mostly) stateless
+- You have a Tailscale connection between those two nodes
+  - Or similar VPN connection, or a LAN connection
+- Your DNS records must be managed by Cloudflare DNS
+- Your servers must be Linux, and able to either run Python, or a Docker container
 
-```sh
-uv sync --all-groups          # or: pip install .
-```
+## Usage
 
-## Configure
+_you seriously want to deploy this thing?_
 
-One file describes **both** sites. Copy the example to each host and select the
-node at runtime:
+Watchdoggy can be deployed using Docker Compose, or as a systemd service.
 
-```sh
-cp config.example.yaml /etc/watchdoggy/config.yaml
-install -m 600 secrets.example.yaml /etc/watchdoggy/secrets.yaml   # optional
-```
+For full details on how to do this, (AI-written) documentation is available in
+[DESCRIPTION.md](DESCRIPTION.md#configure).
 
-Each host picks which node it is with `--node <id>`, `$WATCHDOGGY_NODE`, or (if
-neither is set) auto-detection: the host's FQDN (`hostname -f`) must equal
-exactly one node's `fqdn`; otherwise the daemon refuses to start. Because both
-hosts read the *same bytes*, the common config is identical by construction.
+## Credits
 
-Adding a domain is one line under `ddns.domains`:
+Designed and specified by Mish and coded mostly by DeepSeek v4.1 and Kimi K3.1 Pro, using Command Code and Vercel's [fx](https://github.com/vercel-labs/fx).
 
-```yaml
-ddns:
-  domains:
-    - ingress.example.com
-    - www.example.com
-cloudflare:
-  zone_id: <zone id>    # every domain above is in this one zone
-  proxied: false        # global default for all records
-```
-
-Each domain gets an `A` and `AAAA` record by default; set `ddns.a: false` or
-`ddns.aaaa: false` to skip a family. A domain may instead be an object to
-override the defaults and/or restrict which nodes may serve it with
-`valid_nodes`:
-
-```yaml
-ddns:
-  domains:
-    - {domain: lboro-app.example.com, valid_nodes: [lboro]}  # pinned to Lboro
-    - {domain: api.example.com, proxied: true, aaaa: false}
-```
-
-`valid_nodes` limits which nodes the name may resolve to. Listing a single node
-pins it there (it keeps that node's address — the last one advertised via its
-heartbeat — even while that node is down). Omitting it — or listing every node —
-is ordinary active/standby failover. TTL, proxied status and the zone are global
-under `cloudflare`.
-
-The **common-config fingerprint** covers managed domains (including
-`valid_nodes`), health
-policy, timing, and failover behaviour; it deliberately excludes per-node
-endpoints (`api`, `advertise`, `peer_url`, Caddy URL, echo services) and
-credentials. A fingerprint mismatch blocks automatic takeover, and manual
-takeover requires `--acknowledge-fingerprint` to proceed.
-
-Secrets are never written to config, logs, or SQLite. Prefer environment
-variables (for systemd, an `EnvironmentFile`):
-
-```sh
-CF_API_TOKEN=...                # or the env var named by cloudflare.token_env
-WATCHDOGGY_PEER_SECRET=...      # >= 16 characters
-WATCHDOGGY_NODE=surrey          # which node this host is (optional)
-WATCHDOGGY_CONFIG=/etc/watchdoggy/config.yaml     # optional config path
-WATCHDOGGY_SECRETS=/etc/watchdoggy/secrets.yaml   # optional secrets path
-```
-
-`--config` and `--secrets` take precedence over their corresponding environment
-variables.
-
-Each node's peer API should bind only to its Tailscale interface address
-(`api.bind`), so it is not reachable from the public internet.
-
-## Operate
-
-All commands take `--node <id>` (or `$WATCHDOGGY_NODE`):
-
-```sh
-watchdoggy -c config.yaml --node surrey status        # role, IPs, checks, DNS state
-watchdoggy -c config.yaml --node surrey preflight     # local readiness only
-watchdoggy -c config.yaml --node surrey bootstrap     # establish the FIRST primary
-watchdoggy -c config.yaml --node lboro takeover       # coordinated transfer to this node
-watchdoggy -c config.yaml --node lboro takeover --force
-watchdoggy -c config.yaml --node lboro failback       # coordinated transfer back
-watchdoggy -c config.yaml --node surrey run           # the daemon (systemd)
-```
-
-Bootstrapping is explicit. A fresh node starts `UNINITIALISED` and never writes
-DNS. Designate the standby by running `bootstrap` on the intended primary; the
-other node stays standby.
-
-### Manual takeover / failback flow
-
-`takeover` runs on the node that should become primary:
-
-1. destination preflight (local Caddy, internet, dual-stack IPs, Cloudflare),
-2. ask the current primary to demote and stop DDNS, and verify acknowledgment,
-3. move to `TAKING_OVER`, update and read back every managed record,
-4. become `PRIMARY` only after Cloudflare confirms all records.
-
-`--force` skips only the remote failure window and old-primary demotion. It does
-**not** skip storage health, local Caddy/internet checks, fresh dual-stack IP
-validation, or Cloudflare preflight. When the common config does not match the
-peer, forced takeover also needs `--acknowledge-fingerprint <local fingerprint>`
-(shown by `status`).
-
-`failback` is just a coordinated transfer to the original site; it has no special
-automatic restoration behaviour.
-
-## Docker Compose
-
-`deploy/compose.yaml` runs the daemon as a locked-down, host-networked container.
-Images support `linux/amd64` and `linux/arm64`; GitHub Actions tests the
-application and smoke-tests a native image before publishing multi-architecture
-images to GHCR.
-
-### Docker prerequisites
-
-- Linux, Docker with Compose, and a **host-level** `tailscaled`. A Tailscale
-  process in another container does not give the host its Tailscale interface.
-- The actual host Tailscale address in this node's `api.bind`. Host networking
-  lets watchdoggy bind it directly and preserves the host's IPv4/IPv6 routes.
-- Caddy's admin API metrics enabled globally and reachable from the host at
-  `http://127.0.0.1:2019/metrics`. Do not expose this on a public interface.
-- The public, DNS-only `monitoring.health_url` is a separate Caddy endpoint. Its
-  hostname must follow the active site, normally by including it in
-  `ddns.domains`. It is a Caddy liveness probe, not a backend healthcheck.
-
-For Caddy running directly on the host, add the global [`metrics`
-option](https://caddyserver.com/docs/caddyfile/options#metrics):
-
-```caddyfile
-{
-    metrics
-}
-```
-
-**Containerised Caddy needs extra routing:** its `localhost` is not the Docker
-host's `localhost`. One pattern that keeps the mutation-capable admin API on
-Caddy's loopback is to expose only a metrics reverse proxy. Keep the global
-`metrics` setting above, add this listener to that Caddyfile, and publish only
-its HTTP listener to host loopback:
-
-```caddyfile
-http://:2018 {
-    handle /metrics {
-        reverse_proxy 127.0.0.1:2019
-    }
-    handle {
-        respond "Not found" 404
-    }
-}
-```
-
-```yaml
-# In that Caddy container's Compose service, not deploy/compose.yaml:
-ports:
-  - "127.0.0.1:2019:2018"
-```
-
-This does **not** require setting Caddy's admin listen address to `0.0.0.0`.
-Check `curl --fail http://127.0.0.1:2019/metrics` from each watchdoggy host
-before deployment. Adapt the listener if the port is already in use, and
-preserve normal filesystem/network controls around the Caddy admin socket/API.
-
-### Configure and start
-
-From `deploy/`, make host-specific copies of the examples. The common config
-must later remain **byte-identical** on both hosts:
-
-```sh
-cd deploy
-cp ../config.example.yaml config.yaml
-cp ../secrets.example.yaml secrets.yaml
-$EDITOR config.yaml
-$EDITOR secrets.yaml
-```
-
-In `config.yaml`, leave `state.db_path` as `/var/lib/watchdoggy/state.db` and
-`nodes.*.local.caddy_health_url` as `http://127.0.0.1:2019/metrics` for this
-Compose layout. Set all other example addresses and domains to real values.
-The two `secrets.yaml` files need not be identical, but each must contain valid
-credentials for its node.
-
-The image runs as UID/GID `10001`. Make the mounted state directory writable by
-that identity, and let only that group read the secret file:
-
-```sh
-sudo install -d -m 0750 -o 10001 -g 10001 ./data
-sudo chown root:10001 ./secrets.yaml
-sudo chmod 0640 ./secrets.yaml
-```
-
-Edit `deploy/compose.yaml` on each host:
-
-- Set `WATCHDOGGY_NODE` to `surrey` on one and `lboro` on the other. Explicit
-  selection is required because a container's hostname is not the host FQDN.
-- Replace `./data` with a persistent absolute host path if desired, such as
-  `/mnt/data/watchdoggy`. Give that path the same ownership as above. Keep each
-  node's SQLite state separate and local; never share it through NFS.
-- For a controlled deployment, replace `latest` with an immutable `sha-...` or
-  semver tag. `latest` follows `main`, not necessarily the newest release.
-
-The Compose configuration deliberately has no `ports`, `caddy_network`, `.env`,
-or healthcheck. Secrets are mounted read-only through `secrets.yaml`. Only
-`NET_RAW` is granted for ICMP, the root filesystem is read-only, and other
-capabilities are dropped. There is no healthcheck because preflight failures or
-normal standby/conflict states must not cause restart loops.
-
-If GHCR requires authentication for the package, run `docker login ghcr.io`
-first. Then validate and start:
-
-```sh
-# On either host; exercises local checks, IP discovery, and Cloudflare reads.
-docker compose run --rm watchdoggy preflight
-
-# Only on the intended initial primary of a completely fresh pair.
-docker compose run --rm watchdoggy bootstrap
-
-docker compose up -d
-docker compose logs -f
-```
-
-Do not bootstrap an existing stateful pair again; a new daemon starts inert
-until explicitly bootstrapped.
-
-The image sets the config and secret paths through environment variables, so
-operator commands are short:
-
-```sh
-docker compose exec watchdoggy watchdoggy status
-docker compose exec watchdoggy watchdoggy preflight
-```
-
-For a local image instead of the registry image:
-
-```sh
-docker compose build
-docker compose up -d --no-build
-```
-
-Publishing runs on `main` and `vX.Y.Z` tags. Main produces `latest` and
-`sha-<short-commit>`; version tags produce `X.Y.Z`, `X.Y`, and `X`. Pull requests
-run tests and the native image smoke test without publishing. No workflow
-changes production containers automatically.
-
-## systemd
-
-See `deploy/watchdoggy.service`. Put it at
-`/etc/systemd/system/watchdoggy.service`, put the token/secret and this host's
-`WATCHDOGGY_NODE` in `/etc/watchdoggy/watchdoggy.env` (mode 600), then:
-
-```sh
-systemctl enable --now watchdoggy
-journalctl -u watchdoggy -f
-```
-
-`journalctl` is the v1 incident-history interface.
-
-## How it stays safe
-
-- Only the primary writes DNS during normal operation.
-- No API mutation when records already match; each mutation is read back and
-  verified.
-- If addresses cannot be validated, neither family's records are touched and no
-  cached address is substituted.
-- Partial transfers stay in `TAKING_OVER` and converge forward with bounded,
-  jittered retries and `Retry-After` handling — never rolling back.
-- Two nodes cannot distinguish every site failure from a partition, so
-  best-effort takeover can produce dual primaries. On detecting a dual primary
-  the node reconciles against current Cloudflare records: if one peer clearly
-  owns the records it demotes itself, otherwise both enter `CONFLICT` and stop
-  writing DNS for operator resolution.
-
-See `REQUIREMENTS.md` for the full specification and the acceptance tests it
-maps to.
-
-## Development
-
-```sh
-uv run pytest                 # unit tests + two-node loopback integration harness
-```
-
-The tests mock Cloudflare, the IP echo services, HTTP/ICMP probes, the clocks,
-and storage faults; production DNS is never contacted. The integration harness
-in `tests/cluster.py` runs two real engines with real peer servers on loopback.
+Available under CC-0: do what you like. No warranty.
