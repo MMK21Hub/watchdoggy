@@ -17,7 +17,7 @@ redundant copies of a service (e.g. a web server) Watchdoggy will monitor them a
 
 Watchdoggy does not require a third server: instead, it runs on _both_ of your servers and notices if the other one stops responding. This approach has some limitations (distinguishing a peer being dead vs my connection being dead), but I try to counter this with health checks and heuristics, so it should work well in almost all cases.
 
-Watchdoggy performs failover at the DNS level, so it'll only work for clients that use DNS, unlike the IP re-routing shenanigans you might do in a data center.Nor is it datacenter-grade in other ways, e.g. failing over takes a few minutes (healthcheck period) + DNS TTL, and already-open connections cannot be saved.
+Watchdoggy performs failover at the DNS level, so it'll only work for clients that use DNS, unlike the IP re-routing shenanigans you might do in a data center. Nor is it datacenter-grade in other ways, e.g. failing over takes a few minutes (healthcheck period) + DNS TTL, and already-open connections cannot be saved.
 
 Its goal is not to provide perfect redundancy, but to be 100x better than my homelab going entirely offline due to one power cut.
 
