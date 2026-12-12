@@ -1,0 +1,22 @@
+.git
+.github
+.venv
+.pytest_cache
+.ruff_cache
+**/__pycache__
+**/*.py[cod]
+
+# Tests and deployment files are not needed in the build context.
+tests
+deploy
+
+# Never send local configuration, credentials, or runtime state to a builder.
+.env
+.env.*
+config.yaml
+secrets.yaml
+**/config.yaml
+**/secrets.yaml
+*.db
+*.db-shm
+*.db-wal

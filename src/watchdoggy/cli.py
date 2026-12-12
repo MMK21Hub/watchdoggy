@@ -17,8 +17,17 @@ from .state import StateError
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", "-c", default="config.yaml", help="path to config YAML")
-    parser.add_argument("--secrets", default=None, help="path to secrets YAML (optional)")
+    parser.add_argument(
+        "--config",
+        "-c",
+        default=os.environ.get("WATCHDOGGY_CONFIG", "config.yaml"),
+        help="path to config YAML (defaults to $WATCHDOGGY_CONFIG, else config.yaml)",
+    )
+    parser.add_argument(
+        "--secrets",
+        default=os.environ.get("WATCHDOGGY_SECRETS"),
+        help="path to secrets YAML (defaults to $WATCHDOGGY_SECRETS, if set)",
+    )
     parser.add_argument(
         "--node",
         "-n",

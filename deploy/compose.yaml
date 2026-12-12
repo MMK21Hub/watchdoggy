@@ -1,0 +1,47 @@
+# Run one instance per site. Keep config.yaml identical on both hosts, but set
+# WATCHDOGGY_NODE to the id of the node on each host.
+services:
+  watchdoggy:
+    image: ghcr.io/mmk21hub/watchdoggy:latest
+    # For a local build: docker compose build
+    build:
+      context: ..
+    init: true
+    restart: unless-stopped
+
+    # Required for host-level Tailscale, native IPv4/IPv6 discovery, and reaching
+    # the local Caddy admin endpoint. No ports should be published for watchdoggy.
+    network_mode: host
+
+    # Select the appropriate node on each host. Container hostname/FQDN
+    # auto-detection is deliberately not used for Docker deployments.
+    environment:
+      WATCHDOGGY_NODE: surrey
+      WATCHDOGGY_CONFIG: /etc/watchdoggy/config.yaml
+      WATCHDOGGY_SECRETS: /etc/watchdoggy/secrets.yaml
+
+    # Paths are relative to this directory. Use an absolute, host-owned path for
+    # data in a permanent deployment if preferred (for example /mnt/data/watchdoggy).
+    # config.yaml must be byte-identical on both nodes. Do not share state.db.
+    volumes:
+      - ./config.yaml:/etc/watchdoggy/config.yaml:ro
+      - ./secrets.yaml:/etc/watchdoggy/secrets.yaml:ro
+      - ./data:/var/lib/watchdoggy
+
+    # ICMP needs NET_RAW. The application itself runs as an unprivileged user;
+    # the mounted data directory must be writable by UID/GID 10001.
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+
+    stop_grace_period: 30s
+
+    # No HTTP healthcheck: preflight failures and normal standby/conflict states
+    # must not make Docker restart the failover daemon.

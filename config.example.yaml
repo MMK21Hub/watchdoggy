@@ -22,7 +22,7 @@ nodes:
     # Defaults to http://<api.bind>:<api.port> when omitted.
     advertise: http://100.64.0.1:8787
     local:
-      caddy_health_url: http://127.0.0.1:2019/config/ # Caddy admin API
+      caddy_health_url: http://127.0.0.1:2019/metrics # Caddy admin API; metrics enabled
       caddy_expected_status: 200
       internet_check_urls:
         - https://www.cloudflare.com/cdn-cgi/trace
@@ -36,7 +36,7 @@ nodes:
     api: { bind: 100.64.0.3, port: 8787 }
     advertise: http://100.64.0.3:8787
     local:
-      caddy_health_url: http://127.0.0.1:2019/config/
+      caddy_health_url: http://127.0.0.1:2019/metrics
       caddy_expected_status: 200
       internet_check_urls:
         - https://www.cloudflare.com/cdn-cgi/trace
@@ -63,6 +63,9 @@ ddns:
   domains:
     - ingress.example.com
     - www.example.com
+    # monitoring.health_url must follow the active Caddy, so keep its hostname
+    # in this list (or otherwise move its DNS during every failover).
+    - health.example.com
     - { domain: lboro-app.example.com, valid_nodes: [lboro] }
     - { domain: surrey-app.example.com, valid_nodes: [surrey] }
   a: true

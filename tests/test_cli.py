@@ -35,6 +35,28 @@ def test_cli_status_and_preflight_exit_codes(tmp_path):
     assert payload["role"] == "UNINITIALISED"
 
 
+def test_cli_environment_paths_and_node(tmp_path):
+    config_path, secrets_path = write_config(tmp_path)
+    env = _env()
+    env.update(
+        WATCHDOGGY_CONFIG=str(config_path),
+        WATCHDOGGY_SECRETS=str(secrets_path),
+        WATCHDOGGY_NODE="surrey",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "status", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["node_id"] == "surrey"
+    assert payload["role"] == "UNINITIALISED"
+
+
 def test_cli_autodetect_by_fqdn(tmp_path):
     import socket
 

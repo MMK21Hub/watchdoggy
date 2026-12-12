@@ -15,4 +15,5 @@ wheels/
 *.db-shm
 secrets.yaml
 config.yaml
+deploy/data/
 .pytest_cache

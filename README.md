@@ -112,7 +112,12 @@ variables (for systemd, an `EnvironmentFile`):
 CF_API_TOKEN=...                # or the env var named by cloudflare.token_env
 WATCHDOGGY_PEER_SECRET=...      # >= 16 characters
 WATCHDOGGY_NODE=surrey          # which node this host is (optional)
+WATCHDOGGY_CONFIG=/etc/watchdoggy/config.yaml     # optional config path
+WATCHDOGGY_SECRETS=/etc/watchdoggy/secrets.yaml   # optional secrets path
 ```
+
+`--config` and `--secrets` take precedence over their corresponding environment
+variables.
 
 Each node's peer API should bind only to its Tailscale interface address
 (`api.bind`), so it is not reachable from the public internet.
@@ -152,6 +157,143 @@ peer, forced takeover also needs `--acknowledge-fingerprint <local fingerprint>`
 
 `failback` is just a coordinated transfer to the original site; it has no special
 automatic restoration behaviour.
+
+## Docker Compose
+
+`deploy/compose.yaml` runs the daemon as a locked-down, host-networked container.
+Images support `linux/amd64` and `linux/arm64`; GitHub Actions tests the
+application and smoke-tests a native image before publishing multi-architecture
+images to GHCR.
+
+### Docker prerequisites
+
+- Linux, Docker with Compose, and a **host-level** `tailscaled`. A Tailscale
+  process in another container does not give the host its Tailscale interface.
+- The actual host Tailscale address in this node's `api.bind`. Host networking
+  lets watchdoggy bind it directly and preserves the host's IPv4/IPv6 routes.
+- Caddy's admin API metrics enabled globally and reachable from the host at
+  `http://127.0.0.1:2019/metrics`. Do not expose this on a public interface.
+- The public, DNS-only `monitoring.health_url` is a separate Caddy endpoint. Its
+  hostname must follow the active site, normally by including it in
+  `ddns.domains`. It is a Caddy liveness probe, not a backend healthcheck.
+
+For Caddy running directly on the host, add the global [`metrics`
+option](https://caddyserver.com/docs/caddyfile/options#metrics):
+
+```caddyfile
+{
+    metrics
+}
+```
+
+**Containerised Caddy needs extra routing:** its `localhost` is not the Docker
+host's `localhost`. One pattern that keeps the mutation-capable admin API on
+Caddy's loopback is to expose only a metrics reverse proxy. Keep the global
+`metrics` setting above, add this listener to that Caddyfile, and publish only
+its HTTP listener to host loopback:
+
+```caddyfile
+http://:2018 {
+    handle /metrics {
+        reverse_proxy 127.0.0.1:2019
+    }
+    handle {
+        respond "Not found" 404
+    }
+}
+```
+
+```yaml
+# In that Caddy container's Compose service, not deploy/compose.yaml:
+ports:
+  - "127.0.0.1:2019:2018"
+```
+
+This does **not** require setting Caddy's admin listen address to `0.0.0.0`.
+Check `curl --fail http://127.0.0.1:2019/metrics` from each watchdoggy host
+before deployment. Adapt the listener if the port is already in use, and
+preserve normal filesystem/network controls around the Caddy admin socket/API.
+
+### Configure and start
+
+From `deploy/`, make host-specific copies of the examples. The common config
+must later remain **byte-identical** on both hosts:
+
+```sh
+cd deploy
+cp ../config.example.yaml config.yaml
+cp ../secrets.example.yaml secrets.yaml
+$EDITOR config.yaml
+$EDITOR secrets.yaml
+```
+
+In `config.yaml`, leave `state.db_path` as `/var/lib/watchdoggy/state.db` and
+`nodes.*.local.caddy_health_url` as `http://127.0.0.1:2019/metrics` for this
+Compose layout. Set all other example addresses and domains to real values.
+The two `secrets.yaml` files need not be identical, but each must contain valid
+credentials for its node.
+
+The image runs as UID/GID `10001`. Make the mounted state directory writable by
+that identity, and let only that group read the secret file:
+
+```sh
+sudo install -d -m 0750 -o 10001 -g 10001 ./data
+sudo chown root:10001 ./secrets.yaml
+sudo chmod 0640 ./secrets.yaml
+```
+
+Edit `deploy/compose.yaml` on each host:
+
+- Set `WATCHDOGGY_NODE` to `surrey` on one and `lboro` on the other. Explicit
+  selection is required because a container's hostname is not the host FQDN.
+- Replace `./data` with a persistent absolute host path if desired, such as
+  `/mnt/data/watchdoggy`. Give that path the same ownership as above. Keep each
+  node's SQLite state separate and local; never share it through NFS.
+- For a controlled deployment, replace `latest` with an immutable `sha-...` or
+  semver tag. `latest` follows `main`, not necessarily the newest release.
+
+The Compose configuration deliberately has no `ports`, `caddy_network`, `.env`,
+or healthcheck. Secrets are mounted read-only through `secrets.yaml`. Only
+`NET_RAW` is granted for ICMP, the root filesystem is read-only, and other
+capabilities are dropped. There is no healthcheck because preflight failures or
+normal standby/conflict states must not cause restart loops.
+
+If GHCR requires authentication for the package, run `docker login ghcr.io`
+first. Then validate and start:
+
+```sh
+# On either host; exercises local checks, IP discovery, and Cloudflare reads.
+docker compose run --rm watchdoggy preflight
+
+# Only on the intended initial primary of a completely fresh pair.
+docker compose run --rm watchdoggy bootstrap
+
+docker compose up -d
+docker compose logs -f
+```
+
+Do not bootstrap an existing stateful pair again; a new daemon starts inert
+until explicitly bootstrapped.
+
+The image sets the config and secret paths through environment variables, so
+operator commands are short:
+
+```sh
+docker compose exec watchdoggy watchdoggy status
+docker compose exec watchdoggy watchdoggy preflight
+```
+
+For a local image instead of the registry image:
+
+```sh
+docker compose build
+docker compose up -d --no-build
+```
+
+Publishing runs on `main` and `vX.Y.Z` tags. Main produces `latest` and
+`sha-<short-commit>`; version tags produce `X.Y.Z`, `X.Y`, and `X`. Pull requests
+run tests and the native image smoke test without publishing. No workflow
+changes production containers automatically.
 
 ## systemd
 

@@ -142,7 +142,7 @@ class IpDiscoveryConfig:
 
 @dataclass(frozen=True)
 class LocalChecksConfig:
-    caddy_health_url: str = "http://127.0.0.1:2019/config/"
+    caddy_health_url: str = "http://127.0.0.1:2019/metrics"
     caddy_expected_status: int = 200
     internet_check_urls: tuple[str, ...] = ()
     timeout_seconds: float = 5.0
@@ -343,7 +343,7 @@ def _parse_node(
         advertise = f"http://{api_bind}:{api_port}"
 
     local_doc = {**shared_local, **_as_mapping(doc.get("local"), f"{where}.local")}
-    caddy_health_url = str(local_doc.get("caddy_health_url", "http://127.0.0.1:2019/config/"))
+    caddy_health_url = str(local_doc.get("caddy_health_url", "http://127.0.0.1:2019/metrics"))
     caddy_status = int(local_doc.get("caddy_expected_status", 200))
     internet_urls = _str_tuple(
         local_doc.get("internet_check_urls"), f"{where}.local.internet_check_urls"
