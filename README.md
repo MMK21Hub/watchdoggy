@@ -4,7 +4,7 @@ _woof?_
 
 Automatic dual-location failover and dynamic DNS tool for my homelab.
 
-> [!WARNING] AI disclaimer
+> [!WARNING]
 > Apart from this README, almost all of this project is
 > LLM-generated. Use at your own peril.
 
