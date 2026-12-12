@@ -63,6 +63,57 @@ def test_loads_selected_node(tmp_path):
     assert c2.state.db_path.as_posix() == "/tmp/lboro.db"
 
 
+def test_loader_supplies_defaults(tmp_path):
+    body = """
+    nodes:
+      surrey:
+        fqdn: surrey.test
+        local: {internet_check_urls: ["https://i.test"]}
+      lboro:
+        fqdn: lboro.test
+        local: {internet_check_urls: ["https://i.test"]}
+    ddns:
+      domains: [www.example.com]
+    cloudflare:
+      zone_id: example.com
+    monitoring:
+      health_url: https://h.example.com/
+    ip_discovery:
+      ipv4_services: ["https://a/v4", "https://b/v4"]
+      ipv6_services: ["https://a/v6", "https://b/v6"]
+    """
+    c, _ = _load(tmp_path, body)
+
+    assert c.name == "surrey"
+    assert c.api.bind == "127.0.0.1"
+    assert c.api.port == 8999
+    assert c.state.db_path.as_posix() == "/var/lib/watchdoggy/state.db"
+    assert c.peer.node_id == "lboro"
+    assert c.peer.base_url == "http://127.0.0.1:8999"
+    assert c.peer.heartbeat_interval_seconds == 10
+    assert c.peer.request_timeout_seconds == 5
+    assert c.peer.max_clock_skew_seconds == 120
+    assert c.ddns.a is True
+    assert c.ddns.aaaa is True
+    assert c.cloudflare.token_env == "CF_API_TOKEN"
+    assert c.cloudflare.ttl_seconds == 60
+    assert c.cloudflare.proxied is False
+    assert c.cloudflare.api_base_url == "https://api.cloudflare.com/client/v4"
+    assert c.cloudflare.max_attempts == 8
+    assert c.monitoring.interval_seconds == 30
+    assert c.monitoring.failure_window_seconds == 180
+    assert c.monitoring.health_expected_status == 200
+    assert c.monitoring.http_timeout_seconds == 5
+    assert c.monitoring.icmp_timeout_seconds == 2
+    assert c.monitoring.inbound_heartbeat_timeout_seconds == 60
+    assert c.monitoring.sample_success_logs_every == 20
+    assert c.ip_discovery.timeout_seconds == 5
+    assert c.local.caddy_health_url == "http://127.0.0.1:2019/metrics"
+    assert c.local.caddy_expected_status == 200
+    assert c.local.timeout_seconds == 5
+    assert c.log_level == "INFO"
+
+
 def test_fingerprint_identical_across_nodes(tmp_path):
     # Shared file: both nodes must produce the same common fingerprint.
     p, s = _write(tmp_path, BASE)

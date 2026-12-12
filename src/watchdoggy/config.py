@@ -71,9 +71,9 @@ class DdnsConfig:
     ``cloudflare`` (``proxied``); per-domain entries may override them.
     """
 
-    domains: tuple[DomainSpec, ...] = ()
-    a: bool = True
-    aaaa: bool = True
+    domains: tuple[DomainSpec, ...]
+    a: bool
+    aaaa: bool
 
     def build_records(
         self, *, global_proxied: bool, node_ids: Mapping[str, Any]
@@ -115,57 +115,57 @@ class CloudflareConfig:
     token_env: str
     zone_id: str
     records: tuple[RecordSpec, ...]
-    ttl_seconds: int = 60
-    proxied: bool = False
-    api_base_url: str = "https://api.cloudflare.com/client/v4"
-    max_attempts: int = 8
+    ttl_seconds: int
+    proxied: bool
+    api_base_url: str
+    max_attempts: int
 
 
 @dataclass(frozen=True)
 class MonitoringConfig:
-    interval_seconds: float = 30.0
-    failure_window_seconds: float = 180.0
-    health_url: str = ""
-    health_expected_status: int = 200
-    http_timeout_seconds: float = 5.0
-    icmp_timeout_seconds: float = 2.0
-    inbound_heartbeat_timeout_seconds: float = 60.0
-    sample_success_logs_every: int = 20
+    interval_seconds: float
+    failure_window_seconds: float
+    health_url: str
+    health_expected_status: int
+    http_timeout_seconds: float
+    icmp_timeout_seconds: float
+    inbound_heartbeat_timeout_seconds: float
+    sample_success_logs_every: int
 
 
 @dataclass(frozen=True)
 class IpDiscoveryConfig:
-    ipv4_services: tuple[str, ...] = ()
-    ipv6_services: tuple[str, ...] = ()
-    timeout_seconds: float = 5.0
+    ipv4_services: tuple[str, ...]
+    ipv6_services: tuple[str, ...]
+    timeout_seconds: float
 
 
 @dataclass(frozen=True)
 class LocalChecksConfig:
-    caddy_health_url: str = "http://127.0.0.1:2019/metrics"
-    caddy_expected_status: int = 200
-    internet_check_urls: tuple[str, ...] = ()
-    timeout_seconds: float = 5.0
+    caddy_health_url: str
+    caddy_expected_status: int
+    internet_check_urls: tuple[str, ...]
+    timeout_seconds: float
 
 
 @dataclass(frozen=True)
 class PeerConfig:
-    node_id: str = ""
-    base_url: str = ""
-    heartbeat_interval_seconds: float = 10.0
-    request_timeout_seconds: float = 5.0
-    max_clock_skew_seconds: float = 120.0
+    node_id: str
+    base_url: str
+    heartbeat_interval_seconds: float
+    request_timeout_seconds: float
+    max_clock_skew_seconds: float
 
 
 @dataclass(frozen=True)
 class ApiConfig:
-    bind: str = "127.0.0.1"
-    port: int = 8999
+    bind: str
+    port: int
 
 
 @dataclass(frozen=True)
 class StateConfig:
-    db_path: Path = Path("/var/lib/watchdoggy/state.db")
+    db_path: Path
 
 
 @dataclass(frozen=True)
@@ -199,7 +199,7 @@ class Config:
     local: LocalChecksConfig
     state: StateConfig
     nodes: Mapping[str, NodeSettings]
-    log_level: str = "INFO"
+    log_level: str
 
     def common_fingerprint(self) -> str:
         """Stable hash of behaviour that must match across peers.
@@ -351,7 +351,7 @@ def _parse_node(
     local_timeout = float(local_doc.get("timeout_seconds", 5))
 
     state_doc = _as_mapping(doc.get("state"), f"{where}.state")
-    db_path = Path(str(state_doc.get("db_path", f"{node_id}.db"))).expanduser()
+    db_path = Path(str(state_doc.get("db_path", "/var/lib/watchdoggy/state.db"))).expanduser()
 
     return NodeSettings(
         node_id=node_id,
