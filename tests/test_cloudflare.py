@@ -21,6 +21,7 @@ def _client(cf: FakeCloudflare, *, max_attempts: int = 3):
             RecordSpec(name="www.example.com", type="AAAA"),
         ),
         ttl_seconds=60,
+        proxied=False,
         api_base_url="https://api.cloudflare.test/client/v4",
         max_attempts=max_attempts,
     )
