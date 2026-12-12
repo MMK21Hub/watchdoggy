@@ -1,5 +1,7 @@
 # 🐕 Watchdoggy
 
+[![Test and publish Docker image](https://github.com/MMK21Hub/watchdoggy/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/MMK21Hub/watchdoggy/actions/workflows/docker-publish.yml)
+
 _woof?_
 
 Automatic dual-location failover and dynamic DNS tool for my homelab.
