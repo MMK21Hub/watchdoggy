@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(preflight_p)
     preflight_p.add_argument("--json", action="store_true")
 
-    bootstrap_p = sub.add_parser("bootstrap", help="establish the first primary")
+    bootstrap_p = sub.add_parser("bootstrap", help="establish the first primary (rerun to finish an interrupted bootstrap)")
     _add_common(bootstrap_p)
 
     takeover_p = sub.add_parser("takeover", help="coordinated transfer to this node")
