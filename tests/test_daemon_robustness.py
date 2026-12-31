@@ -62,6 +62,27 @@ def test_structured_logging_redacts_secrets():
     assert "super-secret" not in output
 
 
+def test_preflight_debug_logs_each_stage(tmp_path):
+    import io
+
+    node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
+    stream = io.StringIO()
+    node.engine.log = EventLog(configure_logging("DEBUG", SystemClock(), stream))
+
+    guard = node.engine.preflight()
+
+    assert guard.ok, guard.reason
+    events = [json.loads(line)["event"] for line in stream.getvalue().splitlines()]
+    assert events == [
+        "preflight_local_start",
+        "preflight_local_done",
+        "preflight_public_ip_start",
+        "preflight_public_ip_done",
+        "preflight_cloudflare_start",
+        "preflight_cloudflare_done",
+    ]
+
+
 def test_engine_status_reports_role_and_evidence(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
     node.engine.bootstrap()

@@ -291,6 +291,9 @@ first. Then validate and start:
 # On either host; exercises local checks, IP discovery, and Cloudflare reads.
 docker compose run --rm watchdoggy preflight
 
+# Same check, logging each stage before it starts so a slow step is visible.
+docker compose run --rm watchdoggy preflight --log-level DEBUG
+
 # Only on the intended initial primary of a completely fresh pair.
 docker compose run --rm watchdoggy bootstrap
 

@@ -158,24 +158,41 @@ class Engine:
 
     # -- local / DNS checks --------------------------------------------
     def preflight(self) -> GuardResult:
+        self.log.debug("preflight_local_start")
         local = self.local_checker.check()
         self.last_local_check = local
+        self.log.debug("preflight_local_done", ok=local.ok, detail=local.detail)
         if not local.ok:
             return GuardResult(False, f"local checks failed: {local.detail}", local=local)
 
+        self.log.debug(
+            "preflight_public_ip_start",
+            required_families=[family.value for family in self.config.required_families],
+        )
         observation = self.idiscovery.observe()
+        self.log.debug(
+            "preflight_public_ip_done",
+            ok=observation.complete,
+            ipv4=observation.ipv4,
+            ipv6=observation.ipv6,
+            error=observation.error,
+        )
         if not observation.complete:
             return GuardResult(
                 False, f"public IP validation failed: {observation.error}", local=local, observation=observation
             )
 
+        self.log.debug("preflight_cloudflare_start", records=len(self.config.cloudflare.records))
         try:
             self.cloudflare.preflight()
         except CloudflareError as exc:
+            self.log.debug("preflight_cloudflare_failed", error=str(exc))
             return GuardResult(False, f"cloudflare preflight failed: {exc}", local=local, observation=observation)
         except Exception as exc:  # noqa: BLE001 - expected network errors never crash
+            self.log.debug("preflight_cloudflare_failed", error=str(exc))
             return GuardResult(False, f"cloudflare preflight error: {exc}", local=local, observation=observation)
 
+        self.log.debug("preflight_cloudflare_done")
         return GuardResult(True, "preflight ok", local=local, observation=observation)
 
     def _record_observation(self, observation: IpObservation) -> None:
