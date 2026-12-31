@@ -163,6 +163,12 @@ Bootstrapping is explicit. A fresh node starts `UNINITIALISED` and never writes
 DNS. Designate the standby by running `bootstrap` on the intended primary; the
 other node stays standby.
 
+If a bootstrap stops part-way (for example Cloudflare rejects a record because
+a CNAME already exists on that name), the node stays `TAKING_OVER` with the
+remaining records persisted. Fix the cause and rerun `bootstrap`: it applies
+only the pending records rather than rewriting everything. The daemon also
+retries the pending records on its own while it runs.
+
 ### Manual takeover / failback flow
 
 `takeover` runs on the node that should become primary:

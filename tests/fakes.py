@@ -96,6 +96,7 @@ class FakeCloudflare:
         self.token_valid = True
         self.fail_preflight = False
         self.fail_patch_keys: set[str] = set()
+        self.reject_patch_keys: set[str] = set()
         self.fail_create_keys: set[str] = set()
         self.fail_delete_keys: set[str] = set()
         self.fail_patch_after: int | None = None
@@ -184,6 +185,19 @@ class FakeCloudflare:
                 if method == "PATCH":
                     key = f"{record['name']}/{record['type']}"
                     self.patch_attempts += 1
+                    if key in self.reject_patch_keys:
+                        return self._json(
+                            400,
+                            {
+                                "success": False,
+                                "errors": [
+                                    {
+                                        "code": 81054,
+                                        "message": "A CNAME record with that host already exists.",
+                                    }
+                                ],
+                            },
+                        )
                     if key in self.fail_patch_keys:
                         return self._json(500, {"success": False, "errors": [{"code": 2}]})
                     if self.fail_patch_after is not None and self.patch_attempts > self.fail_patch_after:

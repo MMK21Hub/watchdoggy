@@ -60,6 +60,11 @@ class ActionResult:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+# Transition reason recorded for bootstraps. The abort path keys off this
+# prefix to return to UNINITIALISED rather than STANDBY.
+BOOTSTRAP_REASON = "manual:bootstrap"
+
+
 class Engine:
     """Coordinates role state, DDNS, monitoring-driven takeover and CLI actions."""
 
@@ -530,6 +535,17 @@ class Engine:
         finally:
             self._transition_lock = False
 
+    @staticmethod
+    def _role_before_transfer(transition: TransferProgress) -> Role:
+        """The role a transfer returns to if it aborts before any mutation.
+
+        A bootstrap starts from ``UNINITIALISED``; every other transfer
+        (takeover, failback, automatic) starts from ``STANDBY``.
+        """
+        if transition.reason.startswith(BOOTSTRAP_REASON):
+            return Role.UNINITIALISED
+        return Role.STANDBY
+
     def _converge_transfer(
         self,
         *,
@@ -562,7 +578,10 @@ class Engine:
             # TAKING_OVER and retry; a fresh attempt has not mutated anything yet.
             if transition.pending_records and len(transition.pending_records) == plannable:
                 self.log.error("transfer_cloudflare_unavailable", error=str(exc))
-                self._set_role(Role.STANDBY, reason="transfer-aborted-pre-mutation", transition=TransferProgress())
+                aborted_to = self._role_before_transfer(transition)
+                self._set_role(
+                    aborted_to, reason="transfer-aborted-pre-mutation", transition=TransferProgress()
+                )
                 return ActionResult(False, f"transfer aborted: cloudflare unavailable before mutation: {exc}")
             self.log.error("transfer_cloudflare_unavailable", error=str(exc))
             verification = DnsVerification(
@@ -622,6 +641,12 @@ class Engine:
     # -- manual operations --------------------------------------------
     def bootstrap(self) -> ActionResult:
         state = self.state
+        if state.role == Role.TAKING_OVER:
+            # A previous bootstrap stopped mid-transfer (e.g. Cloudflare rejected
+            # one record). Records already applied stay applied: converge forward
+            # from the durable pending list rather than making the operator wipe
+            # the database and rewrite every record.
+            return self._resume_bootstrap(state)
         if state.role != Role.UNINITIALISED:
             return ActionResult(False, f"bootstrap requires UNINITIALISED state, currently {state.role}")
         blocked = self._ownership_blocked()
@@ -635,10 +660,31 @@ class Engine:
         return self._begin_takeover(
             ipv4=observation.ipv4,
             ipv6=observation.ipv6,
-            reason="manual:bootstrap",
+            reason=BOOTSTRAP_REASON,
             forced=False,
             resolved=guard.resolved,
         )
+
+    def _resume_bootstrap(self, state: StoredState) -> ActionResult:
+        """Finish a bootstrap left in ``TAKING_OVER`` by an earlier attempt."""
+        if not state.transition.in_progress:
+            return ActionResult(
+                False,
+                "bootstrap cannot resume: TAKING_OVER without an in-progress transfer; "
+                "state needs operator recovery",
+            )
+        self.log.warning(
+            "bootstrap_resuming_transfer",
+            reason=state.transition.reason,
+            pending=state.transition.pending_records,
+        )
+        result = self.resume_transfer()
+        if result is None:
+            # Only possible if the role changed underneath us; never guess.
+            return ActionResult(False, f"bootstrap resume aborted: role is now {self.role}")
+        if result.ok:
+            return ActionResult(True, "bootstrap complete", result.data)
+        return ActionResult(False, f"bootstrap incomplete: {result.message}", result.data)
 
     def takeover(
         self,

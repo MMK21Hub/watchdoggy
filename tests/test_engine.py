@@ -238,6 +238,53 @@ def test_partial_transfer_resumes_after_restart(tmp_path):
     assert revived.cloudflare.record_for("www.example.com", "AAAA")["content"] == revived.echo.addresses["echo1.test/v6"]
 
 
+def test_bootstrap_resumes_incomplete_transfer(tmp_path):
+    # Both records must be created; Cloudflare rejects the AAAA create (as it
+    # does when a CNAME already occupies the name) after the A was applied.
+    node = build_node(tmp_path, node_id="surrey", peer_id="lboro", cf_records=[])
+    node.cloudflare.fail_create_keys.add("www.example.com/AAAA")
+    assert not node.engine.bootstrap().ok
+    assert node.engine.role == Role.TAKING_OVER
+    assert _has_record(node.cloudflare, "www.example.com", "A")
+
+    # "Restart" and rerun bootstrap, as an operator would.
+    node.store.close()
+    revived = build_node(
+        tmp_path, node_id="surrey", peer_id="lboro", cf_records=[], fake_cloudflare=node.cloudflare
+    )
+    revived.cloudflare.fail_create_keys.add("www.example.com/AAAA")
+    blocked = revived.engine.bootstrap()
+    assert not blocked.ok
+    assert blocked.message.startswith("bootstrap incomplete:")
+    assert revived.engine.role == Role.TAKING_OVER
+
+    revived.cloudflare.fail_create_keys.clear()
+    posts_before = len(revived.cloudflare.mutations)
+    resumed = revived.engine.bootstrap()
+    assert resumed.ok and resumed.message == "bootstrap complete"
+    assert revived.engine.role == Role.PRIMARY
+    assert revived.engine.state.transition.in_progress is False
+    assert revived.cloudflare.record_for("www.example.com", "AAAA")["content"] == "2606:4700::10"
+    # Only the pending AAAA was written; the applied A was left alone.
+    assert len(revived.cloudflare.mutations) == posts_before + 1
+
+
+def test_bootstrap_resume_aborts_to_uninitialised_before_mutation(tmp_path):
+    node = build_node(tmp_path, node_id="surrey", peer_id="lboro", cf_records=[])
+    node.cloudflare.fail_create_keys.add("www.example.com/A")
+    assert not node.engine.bootstrap().ok
+    assert node.engine.role == Role.TAKING_OVER
+    # Nothing was applied, so Cloudflare being unavailable aborts the transfer.
+    node.cloudflare.fail_preflight = True
+    assert not node.engine.bootstrap().ok
+    assert node.engine.role == Role.UNINITIALISED
+    # A fresh bootstrap then works once Cloudflare is reachable again.
+    node.cloudflare.fail_preflight = False
+    node.cloudflare.fail_create_keys.clear()
+    assert node.engine.bootstrap().ok
+    assert node.engine.role == Role.PRIMARY
+
+
 # -- Test 8: coordinated manual swap demotes first -----------------------
 def test_takeover_demotes_peer_first(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")

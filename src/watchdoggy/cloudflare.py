@@ -21,6 +21,22 @@ class CloudflareRateLimited(CloudflareError):
         self.retry_after = retry_after
 
 
+class CloudflareRejected(CloudflareError):
+    """The API refused the request (HTTP 4xx); retrying cannot help.
+
+    Raised for errors such as a conflicting record (code 81054: a CNAME
+    already exists on that host) or an invalid record body.
+    """
+
+
+# 4xx statuses that describe a transient condition rather than a rejected request.
+_RETRYABLE_4XX = frozenset({408, 429})
+
+
+def _is_rejected(status: int) -> bool:
+    return 400 <= status < 500 and status not in _RETRYABLE_4XX
+
+
 class Absent:
     """Desired-state sentinel: the managed record must not exist."""
 
@@ -112,10 +128,20 @@ class CloudflareClient:
             )
         return resp
 
+    def _error_message(self, method: str, path: str, resp: HttpResponse) -> str:
+        try:
+            payload = resp.json()
+        except HttpError:
+            return f"{method} {path} HTTP {resp.status}"
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        return f"{method} {path} HTTP {resp.status}: {errors}"
+
     def _call_payload(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         resp = self._request(method, path, body)
+        if _is_rejected(resp.status):
+            raise CloudflareRejected(self._error_message(method, path, resp))
         try:
             payload = resp.json()
         except HttpError as exc:
@@ -136,6 +162,8 @@ class CloudflareClient:
         resp = self._request("DELETE", path)
         if resp.status == 404:
             return
+        if _is_rejected(resp.status):
+            raise CloudflareRejected(self._error_message("DELETE", path, resp))
         try:
             payload = resp.json()
         except HttpError as exc:
@@ -410,6 +438,11 @@ class CloudflareClient:
         return [c for c in changes if c.applied and c.verified]
 
     def update_record(self, change: RecordChange) -> None:
+        """Apply one change, retrying only transient failures.
+
+        ``CloudflareRejected`` propagates immediately: a rejected request
+        fails the same way however many times it is repeated.
+        """
         last_error: Exception | None = None
         for attempt in range(1, self._config.max_attempts + 1):
             try:
@@ -418,6 +451,8 @@ class CloudflareClient:
             except CloudflareRateLimited as exc:
                 last_error = exc
                 self._wait(exc.retry_after if exc.retry_after is not None else backoff_delay(attempt, rng=self._rng))
+            except CloudflareRejected:
+                raise
             except CloudflareError as exc:
                 last_error = exc
                 self._wait(backoff_delay(attempt, rng=self._rng))
