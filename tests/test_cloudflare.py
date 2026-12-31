@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from watchdoggy.cloudflare import ABSENT, CloudflareClient, CloudflareError
+from watchdoggy.cloudflare import ABSENT, CloudflareClient, CloudflareError, CloudflareRejected
 
 from .conftest import CF_TOKEN
 from .fakes import FakeCloudflare, RoutingHttpClient
 
 
-def _client(cf: FakeCloudflare, *, max_attempts: int = 3):
+def _client(cf: FakeCloudflare, *, max_attempts: int = 3, sleep=lambda _s: None):
     from watchdoggy.config import CloudflareConfig, RecordSpec
 
     http = RoutingHttpClient()
@@ -25,7 +25,7 @@ def _client(cf: FakeCloudflare, *, max_attempts: int = 3):
         api_base_url="https://api.cloudflare.test/client/v4",
         max_attempts=max_attempts,
     )
-    return CloudflareClient(http, config, CF_TOKEN, timeout=1, sleep=lambda _s: None)
+    return CloudflareClient(http, config, CF_TOKEN, timeout=1, sleep=sleep)
 
 
 def _seed(cf: FakeCloudflare):
@@ -224,6 +224,24 @@ def test_partial_failure_raises_after_bounded_attempts():
         client.apply_all(plan)
     # The A record before the failing one was applied and verified.
     assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+
+
+def test_rejected_request_is_not_retried():
+    cf = FakeCloudflare()
+    _seed(cf)
+    cf.reject_patch_keys.add("www.example.com/AAAA")
+    sleeps: list[float] = []
+    client = _client(cf, max_attempts=8, sleep=sleeps.append)
+    plan = client.plan(_desired("9.9.9.9", "2606:4700::10"))
+    with pytest.raises(CloudflareRejected) as excinfo:
+        client.apply_all(plan)
+    assert "HTTP 400" in str(excinfo.value)
+    assert "81054" in str(excinfo.value)
+    # Exactly one attempt, and no backoff wait before giving up.
+    assert cf.patch_attempts == 2  # A succeeded, AAAA rejected once
+    assert sleeps == []
+    assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::1"
 
 
 def test_preserves_proxied_setting():
