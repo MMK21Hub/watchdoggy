@@ -16,6 +16,45 @@ class Role(StrEnum):
     CONFLICT = "CONFLICT"
 
 
+class IpFamily(StrEnum):
+    """Public IP address family.
+
+    Named like Rust's ``V4``/``V6`` variants; the string value matches the
+    ``ipv4``/``ipv6`` keys used in configuration.
+    """
+
+    V4 = "ipv4"
+    V6 = "ipv6"
+
+    @property
+    def version(self) -> int:
+        return 4 if self is IpFamily.V4 else 6
+
+    @property
+    def record_type(self) -> str:
+        return "A" if self is IpFamily.V4 else "AAAA"
+
+    @property
+    def label(self) -> str:
+        return f"IPv{self.version}"
+
+    @classmethod
+    def from_version(cls, version: int) -> IpFamily:
+        if version == 4:
+            return cls.V4
+        if version == 6:
+            return cls.V6
+        raise ValueError(f"unsupported IP family version {version!r}")
+
+    @classmethod
+    def from_record_type(cls, record_type: str) -> IpFamily:
+        if record_type == "A":
+            return cls.V4
+        if record_type == "AAAA":
+            return cls.V6
+        raise ValueError(f"unsupported DNS record type {record_type!r}")
+
+
 ACTIVE_ROLES = frozenset({Role.PRIMARY, Role.TAKING_OVER})
 INERT_ROLES = frozenset({Role.UNINITIALISED, Role.CONFLICT})
 
@@ -77,10 +116,14 @@ class IpObservation:
     ipv6: str | None = None
     observed_at: float | None = None
     error: str = ""
+    required_families: tuple[IpFamily, ...] = (IpFamily.V4, IpFamily.V6)
 
     @property
     def complete(self) -> bool:
-        return self.ipv4 is not None and self.ipv6 is not None
+        return all(
+            (self.ipv4 if family is IpFamily.V4 else self.ipv6) is not None
+            for family in self.required_families
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -88,6 +131,7 @@ class IpObservation:
             "ipv6": self.ipv6,
             "observed_at": self.observed_at,
             "error": self.error,
+            "required_families": [family.value for family in self.required_families],
         }
 
 

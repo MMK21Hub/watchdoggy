@@ -6,12 +6,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .clock import Clock, utc_iso
-from .cloudflare import CloudflareClient, CloudflareError, RecordChange
+from .cloudflare import (
+    ABSENT,
+    CloudflareClient,
+    CloudflareError,
+    DesiredRecord,
+    RecordChange,
+)
 from .config import Config, RecordSpec, Secrets
 from .ipdiscovery import IpDiscovery
 from .logging_utils import EventLog
 from .models import (
     DnsVerification,
+    IpFamily,
     IpObservation,
     PeerHeartbeat,
     Role,
@@ -33,9 +40,9 @@ class GuardResult:
     def require_observation(self) -> IpObservation:
         """Return the validated IP observation, or raise if the guard lied.
 
-        A passing guard must always carry a complete dual-stack observation;
-        reaching here without one is a programming error, so fail loudly rather
-        than dereferencing ``None``.
+        A passing guard must always carry an observation complete for this
+        node's required address families; reaching here without one is a
+        programming error, so fail loudly rather than dereferencing ``None``.
         """
         if self.observation is None:
             raise RuntimeError(
@@ -183,6 +190,20 @@ class Engine:
         """Public wrapper used by the daemon for standby address refresh."""
         self._record_observation(observation)
 
+    def _missing_required_families(
+        self, ipv4: str | None, ipv6: str | None
+    ) -> list[str]:
+        addresses = {IpFamily.V4: ipv4, IpFamily.V6: ipv6}
+        return [
+            family.label
+            for family in self.config.required_families
+            if not addresses[family]
+        ]
+
+    def _node_supports_record(self, node_id: str, spec: RecordSpec) -> bool:
+        family = IpFamily.from_record_type(spec.type)
+        return self.config.node_has_ip_family(node_id, family)
+
     # -- desired DNS state ---------------------------------------------
     def _node_addresses(self, node_id: str) -> tuple[str | None, str | None]:
         """Best-known public addresses for a node.
@@ -201,8 +222,12 @@ class Engine:
 
     def _desired_content(
         self, spec: RecordSpec, *, ipv4: str | None, ipv6: str | None
-    ) -> str | None:
-        """The address a record should hold, given this node is taking the primary role.
+    ) -> DesiredRecord:
+        """The desired state of a record, given this node is taking the primary role.
+
+        Returns the address it should hold, ``ABSENT`` when the serving node
+        does not have that address family, or ``None`` when the address is not
+        known yet (leave the record untouched).
 
         ``valid_nodes`` restricts which node may serve the name:
         - ``None`` (no restriction): this node serves it, so it takes our fresh
@@ -213,18 +238,24 @@ class Engine:
         """
         allowed = spec.valid_nodes
         if allowed is None or self.config.node_id in allowed:
+            if not self._node_supports_record(self.config.node_id, spec):
+                return ABSENT
             return ipv4 if spec.type == "A" else ipv6
+        any_supported = False
         for node_id in allowed:
+            if not self._node_supports_record(node_id, spec):
+                continue
+            any_supported = True
             node_v4, node_v6 = self._node_addresses(node_id)
             content = node_v4 if spec.type == "A" else node_v6
             if content is not None:
                 return content
-        return None
+        return None if any_supported else ABSENT
 
     def _desired_records(
         self, *, ipv4: str | None, ipv6: str | None
-    ) -> dict[str, str | None]:
-        """Map every managed record key to the address it should hold."""
+    ) -> dict[str, DesiredRecord]:
+        """Map every managed record key to the state it should have."""
         return {
             spec.key: self._desired_content(spec, ipv4=ipv4, ipv6=ipv6)
             for spec in self.config.cloudflare.records
@@ -265,7 +296,13 @@ class Engine:
         self.log.info(
             "ddns_updating",
             changes=[
-                {"record": c.spec.key, "from": c.old_content, "to": c.new_content} for c in changes
+                {
+                    "record": c.spec.key,
+                    "action": c.action,
+                    "from": c.old_content,
+                    "to": c.new_content,
+                }
+                for c in changes
             ],
         )
         verification = self._apply_changes_forward(changes)
@@ -292,6 +329,7 @@ class Engine:
             self.log.info(
                 "ddns_record_updated",
                 record=change.spec.key,
+                action=change.action,
                 content=change.new_content,
                 verified=change.verified,
             )
@@ -303,6 +341,7 @@ class Engine:
         return [
             {
                 "record": c.spec.key,
+                "action": c.action,
                 "old": c.old_content,
                 "new": c.new_content,
                 "applied": c.applied,
@@ -422,8 +461,11 @@ class Engine:
         self.last_reason = reason
 
     def _begin_takeover(self, *, ipv4: str | None, ipv6: str | None, reason: str, forced: bool) -> ActionResult:
-        if ipv4 is None or ipv6 is None:
-            return ActionResult(False, "fresh dual-stack addresses required")
+        missing = self._missing_required_families(ipv4, ipv6)
+        if missing:
+            return ActionResult(
+                False, f"fresh addresses required for {', '.join(missing)}"
+            )
         if self._transition_lock:
             return ActionResult(False, "a role transition is already running")
         self._transition_lock = True
@@ -457,8 +499,13 @@ class Engine:
     def _converge_transfer(self, *, forced: bool) -> ActionResult:
         state = self.state
         transition = state.transition
-        if transition.desired_ipv4 is None or transition.desired_ipv6 is None:
-            return ActionResult(False, "transfer has no desired addresses")
+        missing = self._missing_required_families(
+            transition.desired_ipv4, transition.desired_ipv6
+        )
+        if missing:
+            return ActionResult(
+                False, f"transfer has no desired addresses for {', '.join(missing)}"
+            )
 
         # Desired state is computed offline so the abort check below is exact.
         desired = self._desired_records(
@@ -506,7 +553,9 @@ class Engine:
         self.log.warning("takeover_complete", reason=transition.reason, forced=forced)
         return ActionResult(True, "takeover complete", {"verification": verification.to_json()})
 
-    def _confirm_all_records(self, ipv4: str, ipv6: str) -> DnsVerification:
+    def _confirm_all_records(
+        self, ipv4: str | None, ipv6: str | None
+    ) -> DnsVerification:
         try:
             resolved = self.cloudflare.preflight()
             desired = self._desired_records(ipv4=ipv4, ipv6=ipv6)
@@ -659,15 +708,17 @@ class Engine:
             self.log.error("dual_primary_no_peer_heartbeat")
             self._set_role(Role.CONFLICT, reason="dual-primary:no-peer-heartbeat")
             return
-        peer_addrs = {(peer_hb.ipv4 or "").lower(), (peer_hb.ipv6 or "").lower()}
+        peer_addrs = {a.lower() for a in (peer_hb.ipv4, peer_hb.ipv6) if a}
         local_state = self.state
-        local_addrs = {(local_state.ipv4 or "").lower(), (local_state.ipv6 or "").lower()}
+        local_addrs = {a.lower() for a in (local_state.ipv4, local_state.ipv6) if a}
         # Records pinned to a single node by design say nothing about who owns
         # the shared ingress; only unrestricted (failover) records are evidence.
         shared_names = {
             s.name for s in self.config.cloudflare.records if s.valid_nodes is None
         }
-        records = [r for r in resolved.values() if r.name in shared_names]
+        records = [
+            r for r in resolved.values() if r is not None and r.name in shared_names
+        ]
         contents = {r.content.lower() for r in records}
         if not contents:
             # Every managed record is pinned; ownership cannot be inferred here.

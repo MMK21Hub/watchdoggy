@@ -96,12 +96,23 @@ class FakeCloudflare:
         self.token_valid = True
         self.fail_preflight = False
         self.fail_patch_keys: set[str] = set()
+        self.fail_create_keys: set[str] = set()
+        self.fail_delete_keys: set[str] = set()
         self.fail_patch_after: int | None = None
         self.patch_attempts = 0
         self.rate_limit_next = 0
         self.mutations: list[dict[str, Any]] = []
         self.verify_token_calls = 0
+        self._created = 0
         self._lock = threading.Lock()
+
+    def _next_id(self) -> str:
+        self._created += 1
+        rid = f"created-{self._created}"
+        while rid in self.records:
+            self._created += 1
+            rid = f"created-{self._created}"
+        return rid
 
     def add_record(self, rid: str, name: str, rtype: str, content: str, ttl: int = 60, proxied: bool = False) -> None:
         self.records[rid] = {
@@ -142,6 +153,26 @@ class FakeCloudflare:
                 ]
                 return self._json(200, {"success": True, "result": found})
 
+            if path == zone_prefix and method == "POST":
+                payload = json.loads(body or b"{}")
+                name = str(payload.get("name", "")).rstrip(".")
+                rtype = str(payload.get("type", ""))
+                key = f"{name}/{rtype}"
+                if key in self.fail_create_keys:
+                    return self._json(500, {"success": False, "errors": [{"code": 4}]})
+                rid = self._next_id()
+                record = {
+                    "id": rid,
+                    "name": name,
+                    "type": rtype,
+                    "content": str(payload.get("content", "")),
+                    "ttl": int(payload.get("ttl", 60)),
+                    "proxied": bool(payload.get("proxied", False)),
+                }
+                self.records[rid] = record
+                self.mutations.append({"method": "POST", "id": rid, **payload})
+                return self._json(200, {"success": True, "result": record})
+
             match = re.fullmatch(rf"{re.escape(zone_prefix)}/([^/]+)", path)
             if match:
                 rid = match.group(1)
@@ -167,6 +198,20 @@ class FakeCloudflare:
                     )
                     self.mutations.append({"id": rid, **payload})
                     return self._json(200, {"success": True, "result": record})
+                if method == "DELETE":
+                    key = f"{record['name']}/{record['type']}"
+                    if key in self.fail_delete_keys:
+                        return self._json(500, {"success": False, "errors": [{"code": 5}]})
+                    del self.records[rid]
+                    self.mutations.append(
+                        {
+                            "method": "DELETE",
+                            "id": rid,
+                            "name": record["name"],
+                            "type": record["type"],
+                        }
+                    )
+                    return self._json(200, {"success": True, "result": {"id": rid}})
             return self._json(404, {"success": False, "errors": [{"code": 7000}]})
 
     @staticmethod

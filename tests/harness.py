@@ -79,6 +79,7 @@ def build_node(
     inbound_timeout: float = 60.0,
     advertise: dict[str, str] | None = None,
     domains: list[str | dict] | None = None,
+    node_families: dict[str, dict[str, bool]] | None = None,
     proxied: bool = False,
     cf_records: list[tuple[str, str, str, str]] | None = None,
     prober: FakeProber | None = None,
@@ -96,6 +97,7 @@ def build_node(
         inbound_timeout=inbound_timeout,
         advertise=advertise,
         domains=domains,
+        node_families=node_families,
         proxied=proxied,
     )
     config, secrets = load_config(
@@ -142,6 +144,7 @@ def build_node(
         config.ip_discovery.ipv6_services,
         timeout=1,
         clock=clock,
+        required_families=config.required_families,
     )
     cloudflare = CloudflareClient(
         http, config.cloudflare, secrets.cloudflare_token, timeout=1, sleep=lambda _s: None

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from watchdoggy.cloudflare import CloudflareClient, CloudflareError
+from watchdoggy.cloudflare import ABSENT, CloudflareClient, CloudflareError
 
 from .conftest import CF_TOKEN
 from .fakes import FakeCloudflare, RoutingHttpClient
@@ -41,13 +41,21 @@ def _desired(v4: str, v6: str) -> dict:
     }
 
 
-def test_preflight_requires_exactly_one_record():
+def test_preflight_rejects_multiple_records():
     cf = FakeCloudflare()
     cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
     cf.add_record("r-a2", "www.example.com", "A", "8.8.4.4")
     cf.add_record("r-aaaa", "www.example.com", "AAAA", "2606:4700::1")
-    with pytest.raises(CloudflareError, match="exactly one"):
+    with pytest.raises(CloudflareError, match="at most one"):
         _client(cf).preflight()
+
+
+def test_preflight_allows_missing_records():
+    cf = FakeCloudflare()
+    cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
+    resolved = _client(cf).preflight()
+    assert resolved["www.example.com/A"] is not None
+    assert resolved["www.example.com/AAAA"] is None
 
 
 def test_preflight_requires_token_valid():
@@ -71,6 +79,89 @@ def test_plan_flags_changes_without_mutating():
     plan = _client(cf).plan(_desired("9.9.9.9", "2606:4700::10"))
     assert {c.spec.type for c in plan} == {"A", "AAAA"}
     assert cf.mutations == []
+
+
+def test_plan_creates_missing_record_without_mutating():
+    cf = FakeCloudflare()
+    cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
+    plan = _client(cf).plan(_desired("8.8.8.8", "2606:4700::10"))
+    assert [(c.spec.type, c.action) for c in plan] == [("AAAA", "create")]
+    assert cf.mutations == []
+
+
+def test_plan_deletes_absent_record():
+    cf = FakeCloudflare()
+    _seed(cf)
+    plan = _client(cf).plan(
+        {"www.example.com/A": "8.8.8.8", "www.example.com/AAAA": ABSENT}
+    )
+    assert [(c.spec.type, c.action) for c in plan] == [("AAAA", "delete")]
+    assert cf.mutations == []
+
+
+def test_plan_leaves_unknown_desired_record_untouched():
+    cf = FakeCloudflare()
+    _seed(cf)
+    plan = _client(cf).plan({"www.example.com/A": "9.9.9.9", "www.example.com/AAAA": None})
+    assert [(c.spec.type, c.action) for c in plan] == [("A", "update")]
+
+
+def test_apply_create_and_delete_verify():
+    cf = FakeCloudflare()
+    cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
+    client = _client(cf)
+    plan = client.plan(_desired("8.8.8.8", "2606:4700::10"))
+    applied = client.apply_all(plan)
+    assert len(applied) == 1 and applied[0].action == "create" and applied[0].verified
+    assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::10"
+
+    delete_plan = client.plan(
+        {"www.example.com/A": "8.8.8.8", "www.example.com/AAAA": ABSENT}
+    )
+    deleted = client.apply_all(delete_plan)
+    assert len(deleted) == 1 and deleted[0].action == "delete" and deleted[0].verified
+    assert not any(
+        r["name"] == "www.example.com" and r["type"] == "AAAA"
+        for r in cf.records.values()
+    )
+
+
+def test_create_is_idempotent_when_record_already_exists():
+    cf = FakeCloudflare()
+    cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
+    client = _client(cf)
+    plan = client.plan(_desired("8.8.8.8", "2606:4700::10"))
+    # Simulate a previous create whose response was lost before verification.
+    cf.add_record("r-preexisting", "www.example.com", "AAAA", "2606:4700::1")
+    client.apply_all(plan)
+    aaaa = [
+        r for r in cf.records.values()
+        if r["name"] == "www.example.com" and r["type"] == "AAAA"
+    ]
+    assert len(aaaa) == 1
+    assert aaaa[0]["content"] == "2606:4700::10"
+
+
+def test_delete_is_idempotent_when_record_already_gone():
+    cf = FakeCloudflare()
+    _seed(cf)
+    client = _client(cf)
+    plan = client.plan(
+        {"www.example.com/A": "8.8.8.8", "www.example.com/AAAA": ABSENT}
+    )
+    del cf.records["r-aaaa"]
+    applied = client.apply_all(plan)
+    assert len(applied) == 1 and applied[0].verified
+
+
+def test_create_failure_raises_after_bounded_attempts():
+    cf = FakeCloudflare()
+    cf.add_record("r-a", "www.example.com", "A", "8.8.8.8")
+    cf.fail_create_keys.add("www.example.com/AAAA")
+    client = _client(cf, max_attempts=2)
+    plan = client.plan(_desired("8.8.8.8", "2606:4700::10"))
+    with pytest.raises(CloudflareError):
+        client.apply_all(plan)
 
 
 def test_apply_verifies_readback():

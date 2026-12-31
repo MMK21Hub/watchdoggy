@@ -5,6 +5,7 @@ import textwrap
 import pytest
 
 from watchdoggy.config import ConfigError, load_config
+from watchdoggy.models import IpFamily
 
 BASE = """
 nodes:
@@ -95,6 +96,9 @@ def test_loader_supplies_defaults(tmp_path):
     assert c.peer.max_clock_skew_seconds == 120
     assert c.ddns.a is True
     assert c.ddns.aaaa is True
+    assert c.nodes["surrey"].ipv4 is True
+    assert c.nodes["surrey"].ipv6 is True
+    assert c.required_families == (IpFamily.V4, IpFamily.V6)
     assert c.cloudflare.token_env == "CF_API_TOKEN"
     assert c.cloudflare.ttl_seconds == 60
     assert c.cloudflare.proxied is False
@@ -237,6 +241,75 @@ def test_duplicate_domains_rejected(tmp_path):
 def test_empty_domains_rejected(tmp_path):
     body = BASE.replace("  domains:\n    - www.example.com", "  domains: []")
     with pytest.raises(ConfigError, match="non-empty"):
+        _load(tmp_path, body)
+
+
+def test_node_family_capabilities_parsed(tmp_path):
+    body = BASE.replace(
+        'fqdn: "surrey.test"', 'fqdn: "surrey.test"\n    ipv6: false'
+    )
+    c, _ = _load(tmp_path, body, node="surrey")
+    assert c.nodes["surrey"].ipv4 is True
+    assert c.nodes["surrey"].ipv6 is False
+    assert c.required_families == (IpFamily.V4,)
+    peer, _ = _load(tmp_path, body, node="lboro")
+    assert peer.required_families == (IpFamily.V4, IpFamily.V6)
+
+
+def test_ipv6_only_node_family_capabilities(tmp_path):
+    body = BASE.replace(
+        'fqdn: "surrey.test"', 'fqdn: "surrey.test"\n    ipv4: false'
+    )
+    c, _ = _load(tmp_path, body, node="surrey")
+    assert c.nodes["surrey"].ipv4 is False
+    assert c.required_families == (IpFamily.V6,)
+
+
+def test_node_both_families_disabled_rejected(tmp_path):
+    body = BASE.replace(
+        'fqdn: "surrey.test"',
+        'fqdn: "surrey.test"\n    ipv4: false\n    ipv6: false',
+    )
+    with pytest.raises(ConfigError, match="at least one of ipv4 or ipv6"):
+        _load(tmp_path, body)
+
+
+def test_node_family_invalid_bool_rejected(tmp_path):
+    body = BASE.replace('fqdn: "surrey.test"', 'fqdn: "surrey.test"\n    ipv6: "no"')
+    with pytest.raises(ConfigError, match="ipv6 must be a boolean"):
+        _load(tmp_path, body)
+
+
+def test_fingerprint_includes_node_family_capabilities(tmp_path):
+    p, s = _write(tmp_path, BASE)
+    base, _ = load_config(p, node="surrey", secrets_path=s, environ={})
+    body = BASE.replace(
+        'fqdn: "lboro.test"', 'fqdn: "lboro.test"\n    ipv6: false'
+    )
+    p2, s2 = _write(tmp_path, body)
+    a, _ = load_config(p2, node="surrey", secrets_path=s2, environ={})
+    b, _ = load_config(p2, node="lboro", secrets_path=s2, environ={})
+    assert a.common_fingerprint() == b.common_fingerprint()
+    assert a.common_fingerprint() != base.common_fingerprint()
+
+
+def test_echo_services_omitted_when_no_node_uses_family(tmp_path):
+    body = BASE.replace(
+        'fqdn: "surrey.test"', 'fqdn: "surrey.test"\n    ipv6: false'
+    ).replace(
+        'fqdn: "lboro.test"', 'fqdn: "lboro.test"\n    ipv6: false'
+    ).replace('  ipv6_services: ["https://a/v6", "https://b/v6"]\n', "")
+    c, _ = _load(tmp_path, body)
+    assert c.ip_discovery.ipv6_services == ()
+
+
+def test_echo_services_required_for_any_node_using_family(tmp_path):
+    body = BASE.replace(
+        '  ipv6_services: ["https://a/v6", "https://b/v6"]', "  ipv6_services: []"
+    ).replace(
+        'fqdn: "lboro.test"', 'fqdn: "lboro.test"\n    ipv6: false'
+    )
+    with pytest.raises(ConfigError, match="ipv6_services requires at least two"):
         _load(tmp_path, body)
 
 
