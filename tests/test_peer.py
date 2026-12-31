@@ -7,7 +7,7 @@ import urllib.request
 import pytest
 
 from watchdoggy.clock import ManualClock, SystemClock
-from watchdoggy.http import UrllibHttpClient
+from watchdoggy.http import HttpxHttpClient
 from watchdoggy.logging_utils import EventLog, configure_logging
 from watchdoggy.models import PeerHeartbeat
 from watchdoggy.peer import (
@@ -64,7 +64,7 @@ def peer_server():
 
 def _client(port: int, clock, *, secret: str = SECRET) -> PeerClient:
     return PeerClient(
-        UrllibHttpClient(),
+        HttpxHttpClient(),
         base_url=f"http://127.0.0.1:{port}",
         node_id="surrey",
         secret=secret,

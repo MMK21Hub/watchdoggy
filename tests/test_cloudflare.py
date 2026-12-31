@@ -58,6 +58,34 @@ def test_preflight_allows_missing_records():
     assert resolved["www.example.com/AAAA"] is None
 
 
+def test_preflight_lists_zone_once():
+    cf = FakeCloudflare()
+    _seed(cf)
+    from watchdoggy.config import CloudflareConfig, RecordSpec
+
+    http = RoutingHttpClient()
+    http.add("https://api.cloudflare.test", cf.handler)
+    config = CloudflareConfig(
+        token_env="CF_API_TOKEN",
+        zone_id="example.com",
+        records=(
+            RecordSpec(name="www.example.com", type="A"),
+            RecordSpec(name="www.example.com", type="AAAA"),
+            RecordSpec(name="other.example.com", type="A"),
+        ),
+        ttl_seconds=60,
+        proxied=False,
+        api_base_url="https://api.cloudflare.test/client/v4",
+        max_attempts=3,
+    )
+    resolved = CloudflareClient(http, config, CF_TOKEN, timeout=1, sleep=lambda _s: None).preflight()
+    assert resolved["www.example.com/AAAA"] is not None
+    assert resolved["other.example.com/A"] is None
+    listing = [u for m, u, _ in http.calls if m == "GET" and "/dns_records" in u]
+    assert len(listing) == 1
+    assert "name=" not in listing[0]
+
+
 def test_preflight_requires_token_valid():
     cf = FakeCloudflare()
     _seed(cf)

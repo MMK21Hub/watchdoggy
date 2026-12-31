@@ -12,6 +12,7 @@ from .cloudflare import (
     CloudflareError,
     DesiredRecord,
     RecordChange,
+    RemoteRecord,
 )
 from .config import Config, RecordSpec, Secrets
 from .ipdiscovery import IpDiscovery
@@ -36,6 +37,7 @@ class GuardResult:
     reason: str = ""
     local: LocalCheckResult | None = None
     observation: IpObservation | None = None
+    resolved: dict[str, RemoteRecord | None] | None = None
 
     def require_observation(self) -> IpObservation:
         """Return the validated IP observation, or raise if the guard lied.
@@ -184,7 +186,7 @@ class Engine:
 
         self.log.debug("preflight_cloudflare_start", records=len(self.config.cloudflare.records))
         try:
-            self.cloudflare.preflight()
+            resolved = self.cloudflare.preflight()
         except CloudflareError as exc:
             self.log.debug("preflight_cloudflare_failed", error=str(exc))
             return GuardResult(False, f"cloudflare preflight failed: {exc}", local=local, observation=observation)
@@ -193,7 +195,9 @@ class Engine:
             return GuardResult(False, f"cloudflare preflight error: {exc}", local=local, observation=observation)
 
         self.log.debug("preflight_cloudflare_done")
-        return GuardResult(True, "preflight ok", local=local, observation=observation)
+        return GuardResult(
+            True, "preflight ok", local=local, observation=observation, resolved=resolved
+        )
 
     def _record_observation(self, observation: IpObservation) -> None:
         if observation.complete:
@@ -323,6 +327,8 @@ class Engine:
             ],
         )
         verification = self._apply_changes_forward(changes)
+        if verification.verified:
+            verification = self._confirm_all_records(desired)
         self.last_dns_verification = verification
         self._log_effective_ttls()
         return verification
@@ -351,7 +357,7 @@ class Engine:
                 verified=change.verified,
             )
         return DnsVerification(
-            True, f"updated and verified {applied} record(s)", utc_iso(self.clock.utcnow()), self._records_json(changes)
+            True, f"updated {applied} record(s)", utc_iso(self.clock.utcnow()), self._records_json(changes)
         )
 
     def _records_json(self, changes: list[RecordChange]) -> list[dict[str, Any]]:
@@ -471,13 +477,22 @@ class Engine:
             ipv6=observation.ipv6,
             reason=f"auto:{decision.reason}",
             forced=False,
+            resolved=guard.resolved,
         )
 
     def _abandon_takeover(self, reason: str) -> None:
         self.log.warning("takeover_abandoned", reason=reason)
         self.last_reason = reason
 
-    def _begin_takeover(self, *, ipv4: str | None, ipv6: str | None, reason: str, forced: bool) -> ActionResult:
+    def _begin_takeover(
+        self,
+        *,
+        ipv4: str | None,
+        ipv6: str | None,
+        reason: str,
+        forced: bool,
+        resolved: dict[str, RemoteRecord | None] | None = None,
+    ) -> ActionResult:
         missing = self._missing_required_families(ipv4, ipv6)
         if missing:
             return ActionResult(
@@ -487,10 +502,12 @@ class Engine:
             return ActionResult(False, "a role transition is already running")
         self._transition_lock = True
         try:
-            # Preflight/plan BEFORE committing TAKING_OVER so a Cloudflare failure
-            # before any mutation leaves us in the prior role (abort, stay standby).
+            # Plan BEFORE committing TAKING_OVER so a Cloudflare failure before
+            # any mutation leaves us in the prior role (abort, stay standby).
+            # Reuse the records already fetched during preflight.
             try:
-                resolved = self.cloudflare.preflight()
+                if resolved is None:
+                    resolved = self.cloudflare.preflight()
                 desired = self._desired_records(ipv4=ipv4, ipv6=ipv6)
                 changes = self.cloudflare.plan(desired, resolved)
             except CloudflareError as exc:
@@ -509,11 +526,16 @@ class Engine:
             )
             self._set_role(Role.TAKING_OVER, reason=reason, transition=transition)
             self.log.warning("takeover_started", reason=reason, forced=forced, ipv4=ipv4, ipv6=ipv6)
-            return self._converge_transfer(forced=forced)
+            return self._converge_transfer(forced=forced, resolved=resolved)
         finally:
             self._transition_lock = False
 
-    def _converge_transfer(self, *, forced: bool) -> ActionResult:
+    def _converge_transfer(
+        self,
+        *,
+        forced: bool,
+        resolved: dict[str, RemoteRecord | None] | None = None,
+    ) -> ActionResult:
         state = self.state
         transition = state.transition
         missing = self._missing_required_families(
@@ -530,9 +552,10 @@ class Engine:
         )
         plannable = sum(1 for value in desired.values() if value is not None)
 
-        # Re-plan from current state; a resumed transfer must converge forward.
+        # A resumed transfer has no fresh snapshot, so plan from current state.
         try:
-            resolved = self.cloudflare.preflight()
+            if resolved is None:
+                resolved = self.cloudflare.preflight()
             changes = self.cloudflare.plan(desired, resolved)
         except CloudflareError as exc:
             # A resumed transfer (some records already applied forward) must keep
@@ -549,6 +572,9 @@ class Engine:
             return ActionResult(False, verification.detail)
 
         verification = self._apply_changes_forward(changes)
+        if verification.verified:
+            # Trust the API responses per change, then read the zone back once.
+            verification = self._confirm_all_records(desired)
         self.last_dns_verification = verification
         self._log_effective_ttls()
         if not verification.verified:
@@ -559,11 +585,6 @@ class Engine:
             self.store.save(state)
             return ActionResult(False, verification.detail)
 
-        verification = self._confirm_all_records(transition.desired_ipv4, transition.desired_ipv6)
-        self.last_dns_verification = verification
-        if not verification.verified:
-            return ActionResult(False, verification.detail)
-
         completed = TransferProgress(in_progress=False, started_at=transition.started_at, reason=transition.reason)
         self._set_role(Role.PRIMARY, reason=f"transfer-complete:{transition.reason}", transition=completed)
         self.monitor.reset_window()
@@ -571,18 +592,17 @@ class Engine:
         return ActionResult(True, "takeover complete", {"verification": verification.to_json()})
 
     def _confirm_all_records(
-        self, ipv4: str | None, ipv6: str | None
+        self, desired: dict[str, DesiredRecord]
     ) -> DnsVerification:
         try:
-            resolved = self.cloudflare.preflight()
-            desired = self._desired_records(ipv4=ipv4, ipv6=ipv6)
+            resolved = self.cloudflare.read_records()
             changes = self.cloudflare.plan(desired, resolved)
         except CloudflareError as exc:
             return DnsVerification(False, f"final verification failed: {exc}", utc_iso(self.clock.utcnow()))
         if changes:
             return DnsVerification(
                 False,
-                "records do not all match desired addresses after transfer",
+                "records do not all match desired addresses after applying changes",
                 utc_iso(self.clock.utcnow()),
                 self._records_json(changes),
             )
@@ -617,6 +637,7 @@ class Engine:
             ipv6=observation.ipv6,
             reason="manual:bootstrap",
             forced=False,
+            resolved=guard.resolved,
         )
 
     def takeover(
@@ -663,6 +684,7 @@ class Engine:
             ipv6=observation.ipv6,
             reason=reason + (":forced" if force else ""),
             forced=force,
+            resolved=guard.resolved,
         )
 
     def failback(

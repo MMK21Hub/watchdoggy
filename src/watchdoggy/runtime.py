@@ -9,7 +9,7 @@ from .clock import Clock, SystemClock
 from .cloudflare import CloudflareClient
 from .config import Config, Secrets, load_config
 from .engine import Engine
-from .http import HttpClient, UrllibHttpClient
+from .http import HttpClient, HttpxHttpClient
 from .ipdiscovery import IpDiscovery
 from .logging_utils import EventLog, configure_logging
 from .monitor import HeartbeatTracker, RemoteMonitor
@@ -28,10 +28,15 @@ class Runtime:
     monitor: RemoteMonitor
     heartbeats: HeartbeatTracker
     peer_server: PeerServer | None = None
+    http_client: HttpClient | None = None
 
     def close(self) -> None:
         if self.peer_server is not None:
             self.peer_server.stop()
+        if self.http_client is not None:
+            close = getattr(self.http_client, "close", None)
+            if callable(close):
+                close()
         self.store.close()
 
 
@@ -55,7 +60,7 @@ def build_runtime(
     )
     log = log or EventLog(configure_logging(log_level or config.log_level, clock))
     clock = clock or SystemClock()
-    client = http_client or UrllibHttpClient()
+    client = http_client or HttpxHttpClient()
     prober = prober or SystemProber(client)
 
     store = StateStore(config.state.db_path)
@@ -135,4 +140,5 @@ def build_runtime(
         monitor=monitor,
         heartbeats=heartbeats,
         peer_server=peer_server,
+        http_client=client if http_client is None else None,
     )
