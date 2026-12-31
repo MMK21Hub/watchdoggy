@@ -288,13 +288,10 @@ If GHCR requires authentication for the package, run `docker login ghcr.io`
 first. Then validate and start:
 
 ```sh
-# On either host; exercises local checks, IP discovery, and Cloudflare reads.
-docker compose run --rm watchdoggy preflight
-
-# Same check, logging each stage before it starts so a slow step is visible.
+# Run a pre-flight check (on both hosts) to ensure Caddy, Cloudflare, etc are set up
 docker compose run --rm watchdoggy preflight --log-level DEBUG
 
-# Only on the intended initial primary of a completely fresh pair.
+# Run the bootstrap command on the initial PRIMARY node only
 docker compose run --rm watchdoggy bootstrap
 
 docker compose up -d
