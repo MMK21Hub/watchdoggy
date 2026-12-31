@@ -173,6 +173,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        # Do not keep connections alive across requests: a stopped server must
+        # stop serving, and pooling clients would otherwise ride an existing
+        # handler thread indefinitely.
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         try:
             self.wfile.write(raw)

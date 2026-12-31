@@ -112,7 +112,9 @@ class CloudflareClient:
             )
         return resp
 
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    def _call_payload(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         resp = self._request(method, path, body)
         try:
             payload = resp.json()
@@ -121,9 +123,14 @@ class CloudflareClient:
         if resp.status < 200 or resp.status >= 300:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             raise CloudflareError(f"{method} {path} HTTP {resp.status}: {errors}")
-        if isinstance(payload, dict) and payload.get("success") is False:
+        if not isinstance(payload, dict):
+            raise CloudflareError(f"{method} {path} returned an unexpected payload")
+        if payload.get("success") is False:
             raise CloudflareError(f"{method} {path} unsuccessful: {payload.get('errors')}")
-        return payload.get("result") if isinstance(payload, dict) else None
+        return payload
+
+    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        return self._call_payload(method, path, body).get("result")
 
     def _delete(self, path: str) -> None:
         resp = self._request("DELETE", path)
@@ -187,13 +194,63 @@ class CloudflareClient:
             raise CloudflareError(f"record {spec.name} has unexpected type {record.type}")
         return record
 
-    def preflight(self) -> dict[str, RemoteRecord | None]:
-        """Verify token plus every configured record lookup. No mutations."""
-        self.verify_token()
+    def _list_zone_records(self) -> list[RemoteRecord]:
+        """Fetch every DNS record in the zone, following pagination."""
+        records: list[RemoteRecord] = []
+        page = 1
+        while True:
+            path = f"/zones/{self._config.zone_id}/dns_records?per_page=100&page={page}"
+            payload = self._call_payload("GET", path)
+            result = payload.get("result")
+            if not isinstance(result, list):
+                raise CloudflareError("unexpected zone record list from Cloudflare")
+            for item in result:
+                if not isinstance(item, dict):
+                    raise CloudflareError("malformed record entry from Cloudflare")
+                try:
+                    records.append(
+                        RemoteRecord(
+                            id=str(item["id"]),
+                            name=str(item["name"]).rstrip("."),
+                            type=str(item["type"]),
+                            content=str(item["content"]),
+                            proxied=bool(item.get("proxied", False)),
+                            ttl=int(item.get("ttl", 1)),
+                        )
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise CloudflareError(f"malformed record entry: {exc}") from exc
+            info = payload.get("result_info")
+            total_pages = int(info.get("total_pages", page)) if isinstance(info, dict) else page
+            if page >= total_pages:
+                return records
+            page += 1
+
+    def read_records(self) -> dict[str, RemoteRecord | None]:
+        """Read the whole zone once and resolve every configured record."""
+        by_key: dict[str, list[RemoteRecord]] = {}
+        for record in self._list_zone_records():
+            by_key.setdefault(record.key.lower(), []).append(record)
         resolved: dict[str, RemoteRecord | None] = {}
         for spec in self._config.records:
-            resolved[spec.key] = self.resolve_optional(spec)
+            matches = by_key.get(spec.key.lower(), [])
+            if len(matches) > 1:
+                raise CloudflareError(
+                    f"expected at most one {spec.type} record named {spec.name}, found {len(matches)}"
+                )
+            if not matches:
+                resolved[spec.key] = None
+                continue
+            record = matches[0]
+            if record.type != spec.type:
+                raise CloudflareError(f"record {spec.name} has unexpected type {record.type}")
+            resolved[spec.key] = record
         return resolved
+
+    def preflight(self) -> dict[str, RemoteRecord | None]:
+        """Verify token and read the whole zone once. No mutations."""
+        self.verify_token()
+        return self.read_records()
 
     def plan(
         self,
@@ -273,13 +330,21 @@ class CloudflareClient:
         else:
             raise CloudflareError(f"unknown record action {change.action!r}")
 
+    def _note_effective_ttl(self, change: RecordChange, result: Any) -> None:
+        if not isinstance(result, dict):
+            return
+        effective_ttl = int(result.get("ttl", change.ttl))
+        if effective_ttl != change.ttl:
+            self._effective_ttl_notes[change.spec.key] = effective_ttl
+
     def _patch_record(self, record_id: str, change: RecordChange) -> None:
         body = {
             "content": change.new_content,
             "ttl": change.ttl,
             "proxied": change.proxied,
         }
-        self._call("PATCH", f"/zones/{self._config.zone_id}/dns_records/{record_id}", body)
+        result = self._call("PATCH", f"/zones/{self._config.zone_id}/dns_records/{record_id}", body)
+        self._note_effective_ttl(change, result)
 
     def _apply_update(self, change: RecordChange) -> None:
         if change.record_id is None:
@@ -288,7 +353,7 @@ class CloudflareClient:
             raise CloudflareError(f"update {change.spec.key} has no content")
         self._patch_record(change.record_id, change)
         change.applied = True
-        self._verify(change)
+        change.verified = True
 
     def _apply_create(self, change: RecordChange) -> None:
         if change.new_content is None:
@@ -300,7 +365,7 @@ class CloudflareClient:
             change.record_id = existing.id
             self._patch_record(existing.id, change)
             change.applied = True
-            self._verify(change)
+            change.verified = True
             return
         body = {
             "type": change.spec.type,
@@ -313,8 +378,9 @@ class CloudflareClient:
         if not isinstance(result, dict) or "id" not in result:
             raise CloudflareError(f"create {change.spec.key} returned no record id")
         change.record_id = str(result["id"])
+        self._note_effective_ttl(change, result)
         change.applied = True
-        self._verify(change)
+        change.verified = True
 
     def _apply_delete(self, change: RecordChange) -> None:
         existing = self.resolve_optional(change.spec)
@@ -323,29 +389,6 @@ class CloudflareClient:
             self._delete(path)
             change.record_id = existing.id
         change.applied = True
-        remaining = self.resolve_optional(change.spec)
-        if remaining is not None:
-            raise CloudflareError(
-                f"record {change.spec.key} still exists after delete (id {remaining.id})"
-            )
-        change.verified = True
-
-    def _verify(self, change: RecordChange) -> None:
-        if change.record_id is None:
-            raise CloudflareError(f"record {change.spec.key} has no id for verification")
-        if change.new_content is None:
-            raise CloudflareError(f"record {change.spec.key} has no desired content")
-        result = self._call("GET", f"/zones/{self._config.zone_id}/dns_records/{change.record_id}")
-        if not isinstance(result, dict):
-            raise CloudflareError(f"record {change.spec.key} read-back was empty")
-        content = str(result.get("content", "")).strip().lower()
-        if content != change.new_content.strip().lower():
-            raise CloudflareError(
-                f"record {change.spec.key} read-back mismatch: {content!r} != {change.new_content!r}"
-            )
-        effective_ttl = int(result.get("ttl", change.ttl))
-        if effective_ttl != change.ttl:
-            self._effective_ttl_notes[change.spec.key] = effective_ttl
         change.verified = True
 
     def apply_all(

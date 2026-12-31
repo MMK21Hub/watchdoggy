@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import http.client
 import json
-import ssl
-import urllib.error
-import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+import httpx2
 
 
 class HttpError(Exception):
@@ -44,24 +42,19 @@ class HttpClient(Protocol):
     ) -> HttpResponse: ...
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Surface 3xx responses instead of following them."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-class UrllibHttpClient:
-    """Bounded-timeout HTTP client built on urllib.
+class HttpxHttpClient:
+    """Pooled, keep-alive HTTP client built on httpx2.
 
     TLS verification is on by default. Redirects are surfaced as their raw
     status rather than followed, so health checks see the true response.
     """
 
     def __init__(self, user_agent: str = "watchdoggy/0.1") -> None:
-        self._user_agent = user_agent
-        self._ssl_context = ssl.create_default_context()
-        self._opener = urllib.request.build_opener(_NoRedirect())
+        self._client = httpx2.Client(
+            follow_redirects=False,
+            headers={"User-Agent": user_agent},
+            limits=httpx2.Limits(max_connections=10, max_keepalive_connections=10, keepalive_expiry=30.0),
+        )
 
     def request(
         self,
@@ -74,27 +67,24 @@ class UrllibHttpClient:
     ) -> HttpResponse:
         if timeout <= 0:
             raise HttpError("request timeout must be positive")
-        merged = {"User-Agent": self._user_agent}
-        if headers:
-            merged.update(headers)
-        req = urllib.request.Request(url, data=body, method=method, headers=merged)
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                return HttpResponse(
-                    status=resp.status,
-                    body=resp.read(),
-                    headers={k.lower(): v for k, v in resp.headers.items()},
-                )
-        except urllib.error.HTTPError as exc:
-            raw = b""
-            try:
-                raw = exc.read()
-            except Exception:  # noqa: BLE001, S110 - body best-effort on HTTP errors
-                pass
-            headers_map = {k.lower(): v for k, v in (exc.headers or {}).items()}
-            return HttpResponse(status=exc.code, body=raw, headers=headers_map)
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError, http.client.HTTPException, OSError) as exc:
+            resp = self._client.request(
+                method,
+                url,
+                headers=dict(headers) if headers else None,
+                content=body,
+                timeout=timeout,
+            )
+        except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
             raise HttpError(f"{type(exc).__name__}: {exc}") from exc
+        return HttpResponse(
+            status=resp.status_code,
+            body=resp.content,
+            headers={k.lower(): v for k, v in resp.headers.items()},
+        )
+
+    def close(self) -> None:
+        self._client.close()
 
 
 def get_json(client: HttpClient, url: str, *, headers: Mapping[str, str] | None = None, timeout: float = 5.0) -> Any:

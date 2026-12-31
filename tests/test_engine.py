@@ -42,6 +42,21 @@ def test_bootstrap_then_ddns_writes_once_then_noop(tmp_path):
     assert len(node.cloudflare.mutations) == first_writes
 
 
+def test_bootstrap_preflights_once_then_reads_back_once(tmp_path):
+    node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
+    result = node.engine.bootstrap()
+    assert result.ok, result.message
+    # Token verified once; the zone is listed once for preflight and once for
+    # the final read-back, with no per-record GETs for the updates.
+    assert node.cloudflare.verify_token_calls == 1
+    record_gets = [
+        url for method, url, _ in node.http.calls
+        if method == "GET" and "/dns_records" in url
+    ]
+    assert len(record_gets) == 2
+    assert all("/dns_records/" not in url for url in record_gets)
+
+
 def test_standby_never_writes_dns(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
     node.engine.bootstrap()

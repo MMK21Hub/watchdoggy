@@ -36,9 +36,9 @@ class SharedWorld:
         self.down: set[str] = set()
 
     def http_for(self, node_id: str) -> RoutingHttpClient:
-        from watchdoggy.http import UrllibHttpClient
+        from watchdoggy.http import HttpxHttpClient
 
-        http = RoutingHttpClient(fallback=UrllibHttpClient())
+        http = RoutingHttpClient(fallback=HttpxHttpClient())
         ipv4 = "9.9.9.9" if node_id == "surrey" else "1.1.1.1"
         ipv6 = "2606:4700::10" if node_id == "surrey" else "2606:4700::20"
 
