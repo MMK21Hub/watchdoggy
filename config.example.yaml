@@ -9,6 +9,12 @@
 # Secrets do NOT belong in this file. Supply the Cloudflare token via the env
 # var named by `cloudflare.token_env` (or secrets.yaml), and the peer shared
 # secret via $WATCHDOGGY_PEER_SECRET (or secrets.yaml).
+#
+# Each node declares which public address families it has. Both default to
+# true; set one to false for a single-stack site (e.g. `ipv6: false` for an
+# IPv4-only node, or `ipv4: false` for an IPv6-only node). Managed records for
+# a family the active node does not have are deleted, and are recreated when a
+# node that has that family takes over. At least one family must stay enabled.
 
 nodes:
   surrey:
@@ -16,6 +22,8 @@ nodes:
     # Used by --node auto-detection: matched against this host's FQDN
     # (`hostname -f`). Set WATCHDOGGY_NODE / --node instead to skip detection.
     fqdn: surrey.tailnet.ts.net
+    ipv4: true
+    ipv6: true
     # Peer API binding. Bind to the Tailscale interface so it is not public.
     api: { bind: 100.64.0.1, port: 8999 }
     # URL the other node uses to reach this one (over Tailscale).
@@ -33,6 +41,8 @@ nodes:
   lboro:
     name: Lboro
     fqdn: lboro.tailnet.ts.net
+    ipv4: true
+    ipv6: true
     api: { bind: 100.64.0.3, port: 8999 }
     advertise: http://100.64.0.3:8999
     local:
@@ -93,7 +103,8 @@ monitoring:
   sample_success_logs_every: 20
 
 ip_discovery:
-  # At least two services per family; all successful answers must agree.
+  # At least two services for each family used by any configured node; all
+  # successful answers must agree. A family no node declares can be omitted.
   ipv4_services:
     - https://ip.notable.app
     - https://ipv4.myip.wtf/text

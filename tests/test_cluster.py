@@ -73,6 +73,40 @@ def test_coordinated_manual_takeover_over_loopback(tmp_path):
         cluster.close()
 
 
+def _has_record(cf, name: str, rtype: str) -> bool:
+    return any(r["name"] == name and r["type"] == rtype for r in cf.records.values())
+
+
+def test_mixed_stack_failover_removes_and_recreates_aaaa(tmp_path):
+    cluster = build_cluster(
+        tmp_path, node_families={"lboro": {"ipv6": False}}
+    )
+    try:
+        surrey = cluster.nodes["surrey"]
+        lboro = cluster.nodes["lboro"]
+        assert surrey.engine.bootstrap().ok
+        cf = cluster.world.cloudflare
+        assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+        assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::10"
+
+        lboro.engine.store.update(role=Role.STANDBY)
+        cluster.tick_all()
+        result = lboro.engine.takeover()
+        assert result.ok, result.message
+        assert lboro.engine.role == Role.PRIMARY
+        assert cf.record_for("www.example.com", "A")["content"] == "1.1.1.1"
+        assert not _has_record(cf, "www.example.com", "AAAA")
+
+        cluster.tick_all()
+        result = surrey.engine.failback()
+        assert result.ok, result.message
+        assert surrey.engine.role == Role.PRIMARY
+        assert cf.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+        assert cf.record_for("www.example.com", "AAAA")["content"] == "2606:4700::10"
+    finally:
+        cluster.close()
+
+
 def test_failback_is_a_manual_coordinated_transfer(tmp_path):
     cluster = build_cluster(tmp_path)
     try:

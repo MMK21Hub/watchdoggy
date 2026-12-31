@@ -4,7 +4,7 @@ import json
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .config import CloudflareConfig, RecordSpec
 from .http import HttpClient, HttpError, HttpResponse
@@ -19,6 +19,20 @@ class CloudflareRateLimited(CloudflareError):
     def __init__(self, message: str, retry_after: float | None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class Absent:
+    """Desired-state sentinel: the managed record must not exist."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "ABSENT"
+
+
+ABSENT = Absent()
+DesiredRecord = str | None | Absent
+ChangeAction = Literal["create", "update", "delete"]
 
 
 @dataclass(frozen=True)
@@ -46,9 +60,10 @@ class RemoteRecord:
 @dataclass
 class RecordChange:
     spec: RecordSpec
-    record_id: str
-    old_content: str
-    new_content: str
+    action: ChangeAction
+    record_id: str | None
+    old_content: str | None
+    new_content: str | None
     ttl: int
     proxied: bool
     applied: bool = False
@@ -110,6 +125,20 @@ class CloudflareClient:
             raise CloudflareError(f"{method} {path} unsuccessful: {payload.get('errors')}")
         return payload.get("result") if isinstance(payload, dict) else None
 
+    def _delete(self, path: str) -> None:
+        resp = self._request("DELETE", path)
+        if resp.status == 404:
+            return
+        try:
+            payload = resp.json()
+        except HttpError as exc:
+            raise CloudflareError(f"DELETE {path} returned non-JSON (HTTP {resp.status})") from exc
+        if resp.status < 200 or resp.status >= 300:
+            errors = payload.get("errors") if isinstance(payload, dict) else None
+            raise CloudflareError(f"DELETE {path} HTTP {resp.status}: {errors}")
+        if isinstance(payload, dict) and payload.get("success") is False:
+            raise CloudflareError(f"DELETE {path} unsuccessful: {payload.get('errors')}")
+
     # -- public API ----------------------------------------------------
     def verify_token(self) -> None:
         self._call("GET", "/user/tokens/verify")
@@ -140,50 +169,93 @@ class CloudflareClient:
                 raise CloudflareError(f"malformed record entry: {exc}") from exc
         return records
 
-    def resolve_one(self, spec: RecordSpec) -> RemoteRecord:
-        """Return the single managed record, enforcing exactly-one semantics."""
+    def resolve_optional(self, spec: RecordSpec) -> RemoteRecord | None:
+        """Return the single managed record, or None when it is absent.
+
+        Zero or one record is valid because mixed-family nodes create and delete
+        records as ownership moves. More than one is ambiguous and remains an error.
+        """
         records = [r for r in self.list_records(spec) if r.name.lower() == spec.name.lower()]
-        if len(records) != 1:
+        if len(records) > 1:
             raise CloudflareError(
-                f"expected exactly one {spec.type} record named {spec.name}, found {len(records)}"
+                f"expected at most one {spec.type} record named {spec.name}, found {len(records)}"
             )
+        if not records:
+            return None
         record = records[0]
         if record.type != spec.type:
             raise CloudflareError(f"record {spec.name} has unexpected type {record.type}")
         return record
 
-    def preflight(self) -> dict[str, RemoteRecord]:
+    def preflight(self) -> dict[str, RemoteRecord | None]:
         """Verify token plus every configured record lookup. No mutations."""
         self.verify_token()
-        resolved: dict[str, RemoteRecord] = {}
+        resolved: dict[str, RemoteRecord | None] = {}
         for spec in self._config.records:
-            resolved[spec.key] = self.resolve_one(spec)
+            resolved[spec.key] = self.resolve_optional(spec)
         return resolved
 
     def plan(
-        self, desired: Mapping[str, str | None], resolved: dict[str, RemoteRecord] | None = None
+        self,
+        desired: Mapping[str, DesiredRecord],
+        resolved: dict[str, RemoteRecord | None] | None = None,
     ) -> list[RecordChange]:
         """Compute needed changes without mutating anything.
 
-        ``desired`` maps record key ("name/type") to the address it should hold.
-        A ``None`` value means the desired address is not currently known (e.g. a
-        domain pinned to an offline peer); that record is left untouched.
+        ``desired`` maps record key ("name/type") to:
+        - a string: the address the record should hold,
+        - ``ABSENT``: the record must not exist,
+        - ``None``: the desired state is unknown (e.g. a pinned domain whose
+          peer has not advertised an address); the record is left untouched.
         """
         resolved = resolved if resolved is not None else self.preflight()
         plan: list[RecordChange] = []
         for spec in self._config.records:
-            content = desired.get(spec.key)
-            if content is None:
+            intent = desired.get(spec.key)
+            if intent is None:
                 continue
+            if spec.key not in resolved:
+                raise CloudflareError(f"preflight did not resolve record {spec.key}")
             record = resolved[spec.key]
-            if record.matches(spec, content, self._config.ttl_seconds):
+            if intent is ABSENT:
+                if record is None:
+                    continue
+                plan.append(
+                    RecordChange(
+                        spec=spec,
+                        action="delete",
+                        record_id=record.id,
+                        old_content=record.content,
+                        new_content=None,
+                        ttl=self._config.ttl_seconds,
+                        proxied=spec.proxied,
+                    )
+                )
+                continue
+            if not isinstance(intent, str):
+                raise CloudflareError(f"invalid desired state for {spec.key}: {intent!r}")
+            if record is None:
+                plan.append(
+                    RecordChange(
+                        spec=spec,
+                        action="create",
+                        record_id=None,
+                        old_content=None,
+                        new_content=intent,
+                        ttl=self._config.ttl_seconds,
+                        proxied=spec.proxied,
+                    )
+                )
+                continue
+            if record.matches(spec, intent, self._config.ttl_seconds):
                 continue
             plan.append(
                 RecordChange(
                     spec=spec,
+                    action="update",
                     record_id=record.id,
                     old_content=record.content,
-                    new_content=content,
+                    new_content=intent,
                     ttl=self._config.ttl_seconds,
                     proxied=spec.proxied,
                 )
@@ -191,17 +263,78 @@ class CloudflareClient:
         return plan
 
     def apply_change(self, change: RecordChange) -> None:
-        """Update one record and verify it by reading back. Idempotent."""
+        """Apply one create/update/delete and verify it. Idempotent."""
+        if change.action == "create":
+            self._apply_create(change)
+        elif change.action == "delete":
+            self._apply_delete(change)
+        elif change.action == "update":
+            self._apply_update(change)
+        else:
+            raise CloudflareError(f"unknown record action {change.action!r}")
+
+    def _patch_record(self, record_id: str, change: RecordChange) -> None:
         body = {
             "content": change.new_content,
             "ttl": change.ttl,
             "proxied": change.proxied,
         }
-        self._call("PATCH", f"/zones/{self._config.zone_id}/dns_records/{change.record_id}", body)
+        self._call("PATCH", f"/zones/{self._config.zone_id}/dns_records/{record_id}", body)
+
+    def _apply_update(self, change: RecordChange) -> None:
+        if change.record_id is None:
+            raise CloudflareError(f"update {change.spec.key} has no record id")
+        if change.new_content is None:
+            raise CloudflareError(f"update {change.spec.key} has no content")
+        self._patch_record(change.record_id, change)
         change.applied = True
         self._verify(change)
 
+    def _apply_create(self, change: RecordChange) -> None:
+        if change.new_content is None:
+            raise CloudflareError(f"create {change.spec.key} has no content")
+        existing = self.resolve_optional(change.spec)
+        if existing is not None:
+            # A previous attempt may have created the record before its response
+            # was lost; converge it with a PATCH rather than creating a duplicate.
+            change.record_id = existing.id
+            self._patch_record(existing.id, change)
+            change.applied = True
+            self._verify(change)
+            return
+        body = {
+            "type": change.spec.type,
+            "name": change.spec.name,
+            "content": change.new_content,
+            "ttl": change.ttl,
+            "proxied": change.proxied,
+        }
+        result = self._call("POST", f"/zones/{self._config.zone_id}/dns_records", body)
+        if not isinstance(result, dict) or "id" not in result:
+            raise CloudflareError(f"create {change.spec.key} returned no record id")
+        change.record_id = str(result["id"])
+        change.applied = True
+        self._verify(change)
+
+    def _apply_delete(self, change: RecordChange) -> None:
+        existing = self.resolve_optional(change.spec)
+        if existing is not None:
+            path = f"/zones/{self._config.zone_id}/dns_records/{existing.id}"
+            self._delete(path)
+            change.record_id = existing.id
+        change.applied = True
+        remaining = self.resolve_optional(change.spec)
+        if remaining is not None:
+            raise CloudflareError(
+                f"record {change.spec.key} still exists after delete (id {remaining.id})"
+            )
+        change.verified = True
+
     def _verify(self, change: RecordChange) -> None:
+        if change.record_id is None:
+            raise CloudflareError(f"record {change.spec.key} has no id for verification")
+        if change.new_content is None:
+            raise CloudflareError(f"record {change.spec.key} has no desired content")
         result = self._call("GET", f"/zones/{self._config.zone_id}/dns_records/{change.record_id}")
         if not isinstance(result, dict):
             raise CloudflareError(f"record {change.spec.key} read-back was empty")

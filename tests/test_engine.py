@@ -390,3 +390,120 @@ def test_conflict_is_inert(tmp_path):
         node.clock.advance(30)
     assert node.engine.role == Role.CONFLICT
     assert len(node.cloudflare.mutations) == before
+
+
+# -- Test 10: per-node address-family capabilities ------------------------
+def _has_record(cf, name: str, rtype: str) -> bool:
+    return any(r["name"] == name and r["type"] == rtype for r in cf.records.values())
+
+
+def test_v4_only_node_bootstrap_deletes_aaaa(tmp_path):
+    node = build_node(
+        tmp_path,
+        node_id="surrey",
+        peer_id="lboro",
+        node_families={"surrey": {"ipv6": False}},
+    )
+    guard = node.engine.preflight()
+    assert guard.ok, guard.reason
+    assert guard.observation is not None and guard.observation.ipv6 is None
+    result = node.engine.bootstrap()
+    assert result.ok, result.message
+    assert node.engine.role == Role.PRIMARY
+    assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    assert not _has_record(node.cloudflare, "www.example.com", "AAAA")
+    state = node.store.load()
+    assert state.ipv4 == "9.9.9.9"
+    assert state.ipv6 is None
+
+    mutations = len(node.cloudflare.mutations)
+    verification = node.engine.ddns_cycle()
+    assert verification.verified
+    assert len(node.cloudflare.mutations) == mutations
+
+
+def test_v4_only_preflight_ok_when_aaaa_record_missing(tmp_path):
+    node = build_node(
+        tmp_path,
+        node_id="surrey",
+        peer_id="lboro",
+        node_families={"surrey": {"ipv6": False}},
+        cf_records=[("r-a", "www.example.com", "A", "8.8.8.8")],
+    )
+    guard = node.engine.preflight()
+    assert guard.ok, guard.reason
+    result = node.engine.bootstrap()
+    assert result.ok, result.message
+    assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    assert not _has_record(node.cloudflare, "www.example.com", "AAAA")
+
+
+def test_ipv6_only_node_bootstrap_deletes_a(tmp_path):
+    node = build_node(
+        tmp_path,
+        node_id="surrey",
+        peer_id="lboro",
+        node_families={"surrey": {"ipv4": False}},
+    )
+    guard = node.engine.preflight()
+    assert guard.ok, guard.reason
+    assert guard.observation is not None and guard.observation.ipv4 is None
+    result = node.engine.bootstrap()
+    assert result.ok, result.message
+    assert node.engine.role == Role.PRIMARY
+    assert not _has_record(node.cloudflare, "www.example.com", "A")
+    assert (
+        node.cloudflare.record_for("www.example.com", "AAAA")["content"]
+        == "2606:4700::10"
+    )
+    state = node.store.load()
+    assert state.ipv4 is None
+    assert state.ipv6 == "2606:4700::10"
+
+
+def test_transient_ipv6_failure_does_not_delete_aaaa(tmp_path):
+    node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
+    node.engine.bootstrap()
+    before = len(node.cloudflare.mutations)
+    node.echo.addresses["echo1.test/v4"] = "9.9.9.10"
+    node.echo.addresses["echo2.test/v4"] = "9.9.9.10"
+    node.echo.addresses["echo1.test/v6"] = ""
+    node.echo.addresses["echo2.test/v6"] = ""
+    verification = node.engine.ddns_cycle()
+    assert not verification.verified
+    assert len(node.cloudflare.mutations) == before
+    assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    assert (
+        node.cloudflare.record_for("www.example.com", "AAAA")["content"]
+        == "2606:4700::10"
+    )
+
+
+def test_v4_only_transfer_delete_resumes_after_restart(tmp_path):
+    node = build_node(
+        tmp_path,
+        node_id="surrey",
+        peer_id="lboro",
+        node_families={"surrey": {"ipv6": False}},
+    )
+    node.cloudflare.fail_delete_keys.add("www.example.com/AAAA")
+    result = node.engine.bootstrap()
+    assert not result.ok
+    assert node.engine.role == Role.TAKING_OVER
+    assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
+    assert _has_record(node.cloudflare, "www.example.com", "AAAA")
+
+    node.store.close()
+    revived = build_node(
+        tmp_path,
+        node_id="surrey",
+        peer_id="lboro",
+        node_families={"surrey": {"ipv6": False}},
+        fake_cloudflare=node.cloudflare,
+    )
+    assert revived.engine.role == Role.TAKING_OVER
+    revived.cloudflare.fail_delete_keys.clear()
+    resume = revived.engine.resume_transfer()
+    assert resume is not None and resume.ok
+    assert revived.engine.role == Role.PRIMARY
+    assert not _has_record(revived.cloudflare, "www.example.com", "AAAA")

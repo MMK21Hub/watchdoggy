@@ -152,6 +152,7 @@ def _build_cluster_node(
     interval: float = 30.0,
     inbound_timeout: float = 60.0,
     api_port: int = 0,
+    node_families: dict[str, dict[str, bool]] | None = None,
 ) -> ClusterNode:
     node_dir = base / node_id
     node_dir.mkdir(parents=True, exist_ok=True)
@@ -165,6 +166,7 @@ def _build_cluster_node(
         inbound_timeout=inbound_timeout,
         advertise={"surrey": "http://127.0.0.1:9", "lboro": "http://127.0.0.1:9"},
         api_port=api_port,
+        node_families=node_families,
     )
     config, secrets = load_config(
         config_path, node=node_id, secrets_path=secrets_path, environ={"CF_API_TOKEN": CF_TOKEN}
@@ -176,7 +178,12 @@ def _build_cluster_node(
     store.initialize(config.node_id, config.common_fingerprint())
 
     idiscovery = IpDiscovery(
-        http, config.ip_discovery.ipv4_services, config.ip_discovery.ipv6_services, timeout=1, clock=clock
+        http,
+        config.ip_discovery.ipv4_services,
+        config.ip_discovery.ipv6_services,
+        timeout=1,
+        clock=clock,
+        required_families=config.required_families,
     )
     from watchdoggy.cloudflare import CloudflareClient
 
@@ -249,6 +256,7 @@ def build_cluster(
     failure_window: float = 180.0,
     interval: float = 30.0,
     inbound_timeout: float = 60.0,
+    node_families: dict[str, dict[str, bool]] | None = None,
 ) -> Cluster:
     clock = ManualClock()
     world = SharedWorld()
@@ -257,12 +265,12 @@ def build_cluster(
     surrey = _build_cluster_node(
         base, "surrey", "lboro", 0, clock, world,
         failure_window=failure_window, interval=interval, inbound_timeout=inbound_timeout,
-        api_port=0,
+        api_port=0, node_families=node_families,
     )
     lboro = _build_cluster_node(
         base, "lboro", "surrey", 0, clock, world,
         failure_window=failure_window, interval=interval, inbound_timeout=inbound_timeout,
-        api_port=0,
+        api_port=0, node_families=node_families,
     )
     surrey.engine.peer._base_url = f"http://127.0.0.1:{lboro.port}"
     lboro.engine.peer._base_url = f"http://127.0.0.1:{surrey.port}"

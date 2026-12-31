@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from .models import IpFamily
+
 
 class ConfigError(ValueError):
     """Raised when configuration is missing or malformed."""
@@ -175,6 +177,8 @@ class NodeSettings:
     node_id: str
     name: str
     fqdn: str
+    ipv4: bool
+    ipv6: bool
     api_bind: str
     api_port: int
     advertise: str
@@ -201,6 +205,27 @@ class Config:
     nodes: Mapping[str, NodeSettings]
     log_level: str
 
+    def node_has_ip_family(self, node_id: str, family: IpFamily) -> bool:
+        try:
+            node = self.nodes[node_id]
+        except KeyError as exc:
+            raise ConfigError(f"node {node_id!r} is not configured") from exc
+        return node.ipv4 if family is IpFamily.V4 else node.ipv6
+
+    def node_families(self, node_id: str) -> tuple[IpFamily, ...]:
+        """Address families this node declares it has."""
+        families: list[IpFamily] = []
+        if self.node_has_ip_family(node_id, IpFamily.V4):
+            families.append(IpFamily.V4)
+        if self.node_has_ip_family(node_id, IpFamily.V6):
+            families.append(IpFamily.V6)
+        return tuple(families)
+
+    @property
+    def required_families(self) -> tuple[IpFamily, ...]:
+        """Address families that must be freshly discovered for this node."""
+        return self.node_families(self.node_id)
+
     def common_fingerprint(self) -> str:
         """Stable hash of behaviour that must match across peers.
 
@@ -210,7 +235,14 @@ class Config:
         this file.
         """
         canonical = {
-            "version": 3,
+            "version": 4,
+            "node_families": {
+                node_id: {
+                    "ipv4": self.nodes[node_id].ipv4,
+                    "ipv6": self.nodes[node_id].ipv6,
+                }
+                for node_id in sorted(self.nodes)
+            },
             "records": sorted(
                 [
                     {
@@ -335,6 +367,12 @@ def _parse_node(
     node_id: str, doc: Mapping[str, Any], shared_local: Mapping[str, Any]
 ) -> NodeSettings:
     where = f"nodes.{node_id}"
+    ipv4 = _opt_bool(doc.get("ipv4"), f"{where}.ipv4")
+    ipv6 = _opt_bool(doc.get("ipv6"), f"{where}.ipv6")
+    ipv4_enabled = True if ipv4 is None else ipv4
+    ipv6_enabled = True if ipv6 is None else ipv6
+    if not ipv4_enabled and not ipv6_enabled:
+        raise ConfigError(f"{where}: at least one of ipv4 or ipv6 must be enabled")
     api_doc = _as_mapping(doc.get("api"), f"{where}.api")
     api_bind = str(api_doc.get("bind", "127.0.0.1")).strip()
     api_port = int(api_doc.get("port", 8999))
@@ -357,6 +395,8 @@ def _parse_node(
         node_id=node_id,
         name=str(doc.get("name") or node_id).strip(),
         fqdn=(_opt_str(doc.get("fqdn")) or "").lower(),
+        ipv4=ipv4_enabled,
+        ipv6=ipv6_enabled,
         api_bind=api_bind,
         api_port=api_port,
         advertise=advertise,
@@ -506,9 +546,9 @@ def load_config(
         ipv6_services=_str_tuple(ip_doc.get("ipv6_services"), "ip_discovery.ipv6_services"),
         timeout_seconds=float(ip_doc.get("timeout_seconds", 5)),
     )
-    if len(ip_discovery.ipv4_services) < 2:
+    if any(node.ipv4 for node in nodes.values()) and len(ip_discovery.ipv4_services) < 2:
         raise ConfigError("ip_discovery.ipv4_services requires at least two services")
-    if len(ip_discovery.ipv6_services) < 2:
+    if any(node.ipv6 for node in nodes.values()) and len(ip_discovery.ipv6_services) < 2:
         raise ConfigError("ip_discovery.ipv6_services requires at least two services")
 
     if not selected.internet_check_urls:

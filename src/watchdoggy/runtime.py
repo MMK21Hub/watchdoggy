@@ -67,6 +67,7 @@ def build_runtime(
         config.ip_discovery.ipv6_services,
         timeout=config.ip_discovery.timeout_seconds,
         clock=clock,
+        required_families=config.required_families,
     )
     cloudflare = CloudflareClient(
         client,

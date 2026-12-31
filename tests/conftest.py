@@ -42,6 +42,7 @@ def write_config(
     ipv4_services: tuple[str, ...] = ("https://echo1.test/v4", "https://echo2.test/v4"),
     ipv6_services: tuple[str, ...] = ("https://echo1.test/v6", "https://echo2.test/v6"),
     advertise: dict[str, str] | None = None,
+    node_families: dict[str, dict[str, bool]] | None = None,
     api_port: int = 0,
     extra: str = "",
 ) -> tuple[Path, Path]:
@@ -54,18 +55,24 @@ def write_config(
     if domains is None:
         domains = ["www.example.com"]
     advertise = advertise or {}
+    node_families = node_families or {}
     domain_lines = "\n".join(_fmt_domain(d) for d in domains)
     v4 = ", ".join(f'"{u}"' for u in ipv4_services)
     v6 = ", ".join(f'"{u}"' for u in ipv6_services)
 
     def node_block(nid: str, port: int, dbp: Path) -> str:
         adv = advertise.get(nid, "http://127.0.0.1:9")
+        caps = node_families.get(nid, {})
+        ipv4 = str(caps.get("ipv4", True)).lower()
+        ipv6 = str(caps.get("ipv6", True)).lower()
         return textwrap.indent(
             textwrap.dedent(
                 f"""
                 {nid}:
                   name: {nid.title()}
                   fqdn: "{nid}.test"
+                  ipv4: {ipv4}
+                  ipv6: {ipv6}
                   api: {{bind: 127.0.0.1, port: {port}}}
                   advertise: {adv}
                   local:

@@ -6,7 +6,9 @@
 Active/standby ingress failover for a two-site homelab. One Python daemon runs
 at each site (`surrey` and `lboro`). The **PRIMARY** node keeps the managed
 Cloudflare A/AAAA records pointing at its own public IPv4/IPv6 addresses and
-performs DDNS when they change. The **STANDBY** node watches the primary and
+performs DDNS when they change. Each node declares which address families it
+has; records for a family the active node lacks are removed and later recreated
+when a capable node takes over. The **STANDBY** node watches the primary and
 takes over only when it can confirm, in several independent ways, that the
 primary is really gone.
 
@@ -27,12 +29,13 @@ access go over the ordinary internet.
   3. an authenticated inbound heartbeat from the primary,
   4. an authenticated outbound heartbeat to the primary.
 - **Multiple local guards before any ownership change**: local Caddy admin
-  health, outbound internet, freshly validated dual-stack public addresses, and
-  Cloudflare token/record preflight. Storage must be healthy too.
+  health, outbound internet, freshly validated public addresses for every
+  family the node declares, and Cloudflare token/record preflight. Storage must
+  be healthy too.
 - **DDNS even without failover.** The primary discovers its public addresses
-  from two echo services per family, rejects private/loopback/link-local/unspecified
-  addresses, requires agreement, and makes no API writes when records already
-  match.
+  from two echo services per declared family, rejects
+  private/loopback/link-local/unspecified addresses, requires agreement, and
+  makes no API writes when records already match.
 - **Manual control.** `bootstrap`, `takeover`, `takeover --force`, `failback`.
   There is no automatic failback.
 - **Durable and crash-safe.** Local SQLite state with WAL/FULL sync. On write
@@ -44,9 +47,9 @@ access go over the ordinary internet.
 ## Requirements
 
 - Python 3.12+ on Linux (ARM and x86).
-- Each site: dynamic public IPv4 and IPv6, router forwarding to local Caddy, a
-  DNS-only public Caddy health URL, outbound access to Tailscale, the echo
-  services, and Cloudflare.
+- Each site: dynamic public IPv4 and/or IPv6 (declared per node), router
+  forwarding to local Caddy, a DNS-only public Caddy health URL, outbound
+  access to Tailscale, the echo services, and Cloudflare.
 - A Cloudflare API token limited to DNS read/edit on the configured zones.
 - A shared peer secret (>= 16 characters) used to HMAC-sign peer requests.
 
@@ -84,9 +87,26 @@ cloudflare:
 ```
 
 Each domain gets an `A` and `AAAA` record by default; set `ddns.a: false` or
-`ddns.aaaa: false` to skip a family. A domain may instead be an object to
-override the defaults and/or restrict which nodes may serve it with
-`valid_nodes`:
+`ddns.aaaa: false` to skip a family entirely. Separately, each node declares
+which public address families it actually has under `nodes.<id>` (both default
+to `true`):
+
+```yaml
+nodes:
+  rpi:
+    ipv4: true
+    ipv6: false # IPv4-only node; at least one family must be true
+```
+
+A node with `ipv6: false` does not require IPv6 discovery or echo services.
+While it is primary, managed `AAAA` records are deleted (or left absent); when
+a dual-stack node takes over they are created and verified again. The same
+behaviour applies symmetrically to `ipv4: false` on an IPv6-only node. A
+transient discovery failure for a family the node **does** declare still fails
+closed and touches no records.
+
+A domain may instead be an object to override the record defaults and/or
+restrict which nodes may serve it with `valid_nodes`:
 
 ```yaml
 ddns:
@@ -102,11 +122,11 @@ is ordinary active/standby failover. TTL, proxied status and the zone are global
 under `cloudflare`.
 
 The **common-config fingerprint** covers managed domains (including
-`valid_nodes`), health
-policy, timing, and failover behaviour; it deliberately excludes per-node
-endpoints (`api`, `advertise`, `peer_url`, Caddy URL, echo services) and
-credentials. A fingerprint mismatch blocks automatic takeover, and manual
-takeover requires `--acknowledge-fingerprint` to proceed.
+`valid_nodes`), per-node address-family capabilities, health policy, timing,
+and failover behaviour; it deliberately excludes per-node endpoints (`api`,
+`advertise`, `peer_url`, Caddy URL, echo services) and credentials. A
+fingerprint mismatch blocks automatic takeover, and manual takeover requires
+`--acknowledge-fingerprint` to proceed.
 
 Secrets are never written to config, logs, or SQLite. Prefer environment
 variables (for systemd, an `EnvironmentFile`):
@@ -147,14 +167,15 @@ other node stays standby.
 
 `takeover` runs on the node that should become primary:
 
-1. destination preflight (local Caddy, internet, dual-stack IPs, Cloudflare),
+1. destination preflight (local Caddy, internet, required-family IPs, Cloudflare),
 2. ask the current primary to demote and stop DDNS, and verify acknowledgment,
-3. move to `TAKING_OVER`, update and read back every managed record,
+3. move to `TAKING_OVER`, apply and read back every managed record (updates,
+   creates, and deletes for families the destination lacks),
 4. become `PRIMARY` only after Cloudflare confirms all records.
 
 `--force` skips only the remote failure window and old-primary demotion. It does
-**not** skip storage health, local Caddy/internet checks, fresh dual-stack IP
-validation, or Cloudflare preflight. When the common config does not match the
+**not** skip storage health, local Caddy/internet checks, fresh required-family
+IP validation, or Cloudflare preflight. When the common config does not match the
 peer, forced takeover also needs `--acknowledge-fingerprint <local fingerprint>`
 (shown by `status`).
 
@@ -318,8 +339,10 @@ journalctl -u watchdoggy -f
 - Only the primary writes DNS during normal operation.
 - No API mutation when records already match; each mutation is read back and
   verified.
-- If addresses cannot be validated, neither family's records are touched and no
-  cached address is substituted.
+- If a family the node declares cannot be validated, no records are touched and
+  no cached address is substituted. Families a node declares unavailable are
+  never probed; records using them are removed while that node is primary and
+  recreated by a capable node.
 - Partial transfers stay in `TAKING_OVER` and converge forward with bounded,
   jittered retries and `Retry-After` handling — never rolling back.
 - Two nodes cannot distinguish every site failure from a partition, so
