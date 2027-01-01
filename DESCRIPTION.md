@@ -303,8 +303,8 @@ docker compose run --rm watchdoggy preflight --log-level DEBUG
 
 # Bootstrap each node
 # Writes DNS records (if --primary) and initialises the databases and nodes' states
-docker compose run --rm watchdoggy bootstrap --primary # on the initial PRIMARY host only
-docker compose run --rm watchdoggy bootstrap --standby # on the other host
+docker compose run --rm watchdoggy bootstrap --primary # on the initial PRIMARY node only
+docker compose run --rm watchdoggy bootstrap --standby # on the other node
 
 # Start it for real
 docker compose up -d
