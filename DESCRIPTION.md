@@ -152,7 +152,8 @@ All commands take `--node <id>` (or `$WATCHDOGGY_NODE`):
 ```sh
 watchdoggy -c config.yaml --node surrey status        # role, IPs, checks, DNS state
 watchdoggy -c config.yaml --node surrey preflight     # local readiness only
-watchdoggy -c config.yaml --node surrey bootstrap     # establish the FIRST primary
+watchdoggy -c config.yaml --node surrey bootstrap --primary   # establish the FIRST primary
+watchdoggy -c config.yaml --node lboro bootstrap --standby    # designate the other node standby
 watchdoggy -c config.yaml --node lboro takeover       # coordinated transfer to this node
 watchdoggy -c config.yaml --node lboro takeover --force
 watchdoggy -c config.yaml --node lboro failback       # coordinated transfer back
@@ -160,12 +161,15 @@ watchdoggy -c config.yaml --node surrey run           # the daemon (systemd)
 ```
 
 Bootstrapping is explicit. A fresh node starts `UNINITIALISED` and never writes
-DNS. Designate the standby by running `bootstrap` on the intended primary; the
-other node stays standby.
+DNS. Run `bootstrap --primary` on the intended primary and `bootstrap --standby`
+on the other node; either may be run first, and an `UNINITIALISED` node never
+takes over or writes DNS. `bootstrap --standby` runs the same preflight as the
+primary (local Caddy, internet, public addresses, Cloudflare read) and only
+then moves the node to `STANDBY`. Bare `bootstrap` is an error.
 
-If a bootstrap stops part-way (for example Cloudflare rejects a record because
+If a `bootstrap --primary` stops part-way (for example Cloudflare rejects a record because
 a CNAME already exists on that name), the node stays `TAKING_OVER` with the
-remaining records persisted. Fix the cause and rerun `bootstrap`: it applies
+remaining records persisted. Fix the cause and rerun `bootstrap --primary`: it applies
 only the pending records rather than rewriting everything. The daemon also
 retries the pending records on its own while it runs.
 
@@ -294,14 +298,16 @@ If GHCR requires authentication for the package, run `docker login ghcr.io`
 first. Then validate and start:
 
 ```sh
-# Run a pre-flight check (on both hosts) to ensure Caddy, Cloudflare, etc are set up
+# Optional: Run a pre-flight check (on both hosts) to ensure Caddy, Cloudflare, etc are set up
 docker compose run --rm watchdoggy preflight --log-level DEBUG
 
-# Run the bootstrap command on the initial PRIMARY node only
-docker compose run --rm watchdoggy bootstrap
+# Bootstrap each node
+# Writes DNS records (if --primary) and initialises the databases and nodes' states
+docker compose run --rm watchdoggy bootstrap --primary # on the initial PRIMARY host only
+docker compose run --rm watchdoggy bootstrap --standby # on the other host
 
+# Start it for real
 docker compose up -d
-docker compose logs -f
 ```
 
 Do not bootstrap an existing stateful pair again; a new daemon starts inert

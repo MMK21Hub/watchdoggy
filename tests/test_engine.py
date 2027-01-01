@@ -30,7 +30,7 @@ def test_fresh_node_never_writes_dns(tmp_path):
 # -- Test 2: only primary DDNS, no writes when records match --------------
 def test_bootstrap_then_ddns_writes_once_then_noop(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert result.ok, result.message
     assert node.engine.role == Role.PRIMARY
     first_writes = len(node.cloudflare.mutations)
@@ -44,7 +44,7 @@ def test_bootstrap_then_ddns_writes_once_then_noop(tmp_path):
 
 def test_bootstrap_preflights_once_then_reads_back_once(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert result.ok, result.message
     # Token verified once; the zone is listed once for preflight and once for
     # the final read-back, with no per-record GETs for the updates.
@@ -59,7 +59,7 @@ def test_bootstrap_preflights_once_then_reads_back_once(tmp_path):
 
 def test_standby_never_writes_dns(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     # Force back to standby via peer demotion path.
     node.engine.serve_demote("test")
     assert node.engine.role == Role.STANDBY
@@ -70,7 +70,7 @@ def test_standby_never_writes_dns(tmp_path):
 
 def test_ddns_with_unvalidated_address_changes_nothing(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     before = len(node.cloudflare.mutations)
     node.echo.addresses["echo1.test/v4"] = ""
     node.echo.addresses["echo2.test/v4"] = ""
@@ -84,7 +84,7 @@ def test_ddns_with_unvalidated_address_changes_nothing(tmp_path):
 # -- Test 3: any one success resets window --------------------------------
 def test_single_recovering_class_resets_window(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=180, interval=30)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     node.prober.icmp_up = False
     node.prober.http_ok = False
@@ -116,7 +116,7 @@ def test_single_recovering_class_resets_window(tmp_path):
 # -- Test 4: four failing classes trigger only after guards pass ----------
 def test_full_quorum_triggers_takeover_after_guards(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=180, interval=30)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
 
     # The peer was alive earlier (config matches), then went silent.
@@ -140,7 +140,7 @@ def test_full_quorum_triggers_takeover_after_guards(tmp_path):
 
 def test_takeover_blocked_when_local_check_fails(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     node.prober.icmp_up = False
     node.prober.http_ok = False
@@ -154,7 +154,7 @@ def test_takeover_blocked_when_local_check_fails(tmp_path):
 
 def test_takeover_blocked_on_config_mismatch(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     node.prober.icmp_up = False
     node.prober.http_ok = False
@@ -172,7 +172,7 @@ def test_takeover_blocked_on_config_mismatch(tmp_path):
 # -- Test 5: Tailscale-only or Caddy-only failure not enough --------------
 def test_tailscale_only_failure_does_not_trigger(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     # ICMP and HTTP still succeed; only peer heartbeat stale.
     for _ in range(6):
@@ -183,7 +183,7 @@ def test_tailscale_only_failure_does_not_trigger(tmp_path):
 
 def test_public_caddy_only_failure_does_not_trigger(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     node.prober.http_ok = False
     _record_peer_alive(node)
@@ -198,7 +198,7 @@ def test_public_caddy_only_failure_does_not_trigger(tmp_path):
 # -- Test 6: degraded storage blocks takeover ----------------------------
 def test_degraded_storage_blocks_takeover(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     # Simulate degraded storage.
     node.store._enter_degraded("disk full")
@@ -218,7 +218,7 @@ def test_partial_transfer_resumes_after_restart(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
     # Fail the AAAA patch so the transfer stops mid-way.
     node.cloudflare.fail_patch_keys.add("www.example.com/AAAA")
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert not result.ok
     assert node.engine.role == Role.TAKING_OVER
     # A was applied, AAAA not.
@@ -243,7 +243,7 @@ def test_bootstrap_resumes_incomplete_transfer(tmp_path):
     # does when a CNAME already occupies the name) after the A was applied.
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", cf_records=[])
     node.cloudflare.fail_create_keys.add("www.example.com/AAAA")
-    assert not node.engine.bootstrap().ok
+    assert not node.engine.bootstrap("primary").ok
     assert node.engine.role == Role.TAKING_OVER
     assert _has_record(node.cloudflare, "www.example.com", "A")
 
@@ -253,14 +253,14 @@ def test_bootstrap_resumes_incomplete_transfer(tmp_path):
         tmp_path, node_id="surrey", peer_id="lboro", cf_records=[], fake_cloudflare=node.cloudflare
     )
     revived.cloudflare.fail_create_keys.add("www.example.com/AAAA")
-    blocked = revived.engine.bootstrap()
+    blocked = revived.engine.bootstrap("primary")
     assert not blocked.ok
     assert blocked.message.startswith("bootstrap incomplete:")
     assert revived.engine.role == Role.TAKING_OVER
 
     revived.cloudflare.fail_create_keys.clear()
     posts_before = len(revived.cloudflare.mutations)
-    resumed = revived.engine.bootstrap()
+    resumed = revived.engine.bootstrap("primary")
     assert resumed.ok and resumed.message == "bootstrap complete"
     assert revived.engine.role == Role.PRIMARY
     assert revived.engine.state.transition.in_progress is False
@@ -272,23 +272,41 @@ def test_bootstrap_resumes_incomplete_transfer(tmp_path):
 def test_bootstrap_resume_aborts_to_uninitialised_before_mutation(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", cf_records=[])
     node.cloudflare.fail_create_keys.add("www.example.com/A")
-    assert not node.engine.bootstrap().ok
+    assert not node.engine.bootstrap("primary").ok
     assert node.engine.role == Role.TAKING_OVER
     # Nothing was applied, so Cloudflare being unavailable aborts the transfer.
     node.cloudflare.fail_preflight = True
-    assert not node.engine.bootstrap().ok
+    assert not node.engine.bootstrap("primary").ok
     assert node.engine.role == Role.UNINITIALISED
     # A fresh bootstrap then works once Cloudflare is reachable again.
     node.cloudflare.fail_preflight = False
     node.cloudflare.fail_create_keys.clear()
-    assert node.engine.bootstrap().ok
+    assert node.engine.bootstrap("primary").ok
     assert node.engine.role == Role.PRIMARY
+
+
+def test_bootstrap_standby_writes_nothing_and_blocks_on_preflight(tmp_path):
+    node = build_node(tmp_path, node_id="lboro", peer_id="surrey")
+    node.prober.local_ok = False
+    blocked = node.engine.bootstrap("standby")
+    assert not blocked.ok and blocked.message.startswith("bootstrap blocked: local checks failed")
+    assert node.engine.role == Role.UNINITIALISED
+
+    node.prober.local_ok = True
+    result = node.engine.bootstrap("standby")
+    assert result.ok, result.message
+    assert node.engine.role == Role.STANDBY
+    assert node.cloudflare.mutations == []
+    # The validated addresses were recorded so a later takeover can use them.
+    assert node.engine.state.ipv4 == node.echo.addresses["echo1.test/v4"]
+    assert node.engine.ddns_cycle().verified is False
+    assert node.engine.bootstrap("bogus").ok is False
 
 
 # -- Test 8: coordinated manual swap demotes first -----------------------
 def test_takeover_demotes_peer_first(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
 
     calls: list[str] = []
@@ -312,7 +330,7 @@ def test_takeover_demotes_peer_first(tmp_path):
 
 def test_coordinated_takeover_aborts_if_peer_demote_fails(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     _record_peer_alive(node)
     before = len(node.cloudflare.mutations)
@@ -325,7 +343,7 @@ def test_coordinated_takeover_aborts_if_peer_demote_fails(tmp_path):
 # -- Test 9: forced takeover guards still apply --------------------------
 def test_forced_takeover_skips_peer_but_keeps_guards(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
 
     # Peer fingerprint known and matching, but peer unreachable: forced works.
@@ -337,7 +355,7 @@ def test_forced_takeover_skips_peer_but_keeps_guards(tmp_path):
     # Now a fresh standby and prove forced still respects the local guard.
     (tmp_path / "n2").mkdir()
     node2 = build_node(tmp_path / "n2", node_id="surrey", peer_id="lboro")
-    node2.engine.bootstrap()
+    node2.engine.bootstrap("primary")
     node2.engine.serve_demote("standby")
     _record_peer_alive(node2, nonce="known-config-2")
     node2.prober.local_ok = False  # local Caddy/internet guard fails
@@ -347,7 +365,7 @@ def test_forced_takeover_skips_peer_but_keeps_guards(tmp_path):
 
 def test_forced_takeover_requires_fingerprint_ack_on_mismatch(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     _record_peer_alive(node, fingerprint="different-config")
     result = node.engine.takeover(force=True)
@@ -362,7 +380,7 @@ def test_forced_takeover_requires_fingerprint_ack_on_mismatch(tmp_path):
 # -- Test 9b: no automatic failback --------------------------------------
 def test_former_primary_does_not_auto_failback(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     # Many cycles with the peer behaving normally must never reclaim.
     _record_peer_alive(node)
@@ -376,7 +394,7 @@ def test_former_primary_does_not_auto_failback(tmp_path):
 # -- Test 9c: dual-primary reconciliation --------------------------------
 def test_dual_primary_peer_owns_dns_demotes_self(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     assert node.engine.role == Role.PRIMARY
     # Point DNS at the peer's addresses and have the peer claim PRIMARY.
     node.cloudflare.record_for("www.example.com", "A")["content"] = "8.8.8.8"
@@ -387,7 +405,7 @@ def test_dual_primary_peer_owns_dns_demotes_self(tmp_path):
 
 def test_dual_primary_ambiguous_enters_conflict(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.cloudflare.record_for("www.example.com", "A")["content"] = "1.1.1.1"
     node.cloudflare.record_for("www.example.com", "AAAA")["content"] = "2606:4700::99"
     _record_peer_alive(node, role="PRIMARY", nonce="dual2")
@@ -400,7 +418,7 @@ def test_dual_primary_ambiguous_enters_conflict(tmp_path):
 
 def test_cloudflare_preflight_failure_aborts_to_standby(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     assert node.engine.role == Role.STANDBY
     _record_peer_alive(node, nonce="cfg")
@@ -416,7 +434,7 @@ def test_cloudflare_preflight_failure_aborts_to_standby(tmp_path):
 def test_restart_resets_failure_window(tmp_path):
     # Long window so a short pre-restart failure streak never triggers takeover.
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=600, interval=10, inbound_timeout=30)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     _record_peer_alive(node, nonce="cfg")
     node.prober.icmp_up = False
@@ -442,7 +460,7 @@ def test_restart_resets_failure_window(tmp_path):
 
 def test_conflict_is_inert(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.store.update(role=Role.CONFLICT)
     node.prober.icmp_up = False
     node.prober.http_ok = False
@@ -469,7 +487,7 @@ def test_v4_only_node_bootstrap_deletes_aaaa(tmp_path):
     guard = node.engine.preflight()
     assert guard.ok, guard.reason
     assert guard.observation is not None and guard.observation.ipv6 is None
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert result.ok, result.message
     assert node.engine.role == Role.PRIMARY
     assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
@@ -494,7 +512,7 @@ def test_v4_only_preflight_ok_when_aaaa_record_missing(tmp_path):
     )
     guard = node.engine.preflight()
     assert guard.ok, guard.reason
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert result.ok, result.message
     assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"
     assert not _has_record(node.cloudflare, "www.example.com", "AAAA")
@@ -510,7 +528,7 @@ def test_ipv6_only_node_bootstrap_deletes_a(tmp_path):
     guard = node.engine.preflight()
     assert guard.ok, guard.reason
     assert guard.observation is not None and guard.observation.ipv4 is None
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert result.ok, result.message
     assert node.engine.role == Role.PRIMARY
     assert not _has_record(node.cloudflare, "www.example.com", "A")
@@ -525,7 +543,7 @@ def test_ipv6_only_node_bootstrap_deletes_a(tmp_path):
 
 def test_transient_ipv6_failure_does_not_delete_aaaa(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     before = len(node.cloudflare.mutations)
     node.echo.addresses["echo1.test/v4"] = "9.9.9.10"
     node.echo.addresses["echo2.test/v4"] = "9.9.9.10"
@@ -549,7 +567,7 @@ def test_v4_only_transfer_delete_resumes_after_restart(tmp_path):
         node_families={"surrey": {"ipv6": False}},
     )
     node.cloudflare.fail_delete_keys.add("www.example.com/AAAA")
-    result = node.engine.bootstrap()
+    result = node.engine.bootstrap("primary")
     assert not result.ok
     assert node.engine.role == Role.TAKING_OVER
     assert node.cloudflare.record_for("www.example.com", "A")["content"] == "9.9.9.9"

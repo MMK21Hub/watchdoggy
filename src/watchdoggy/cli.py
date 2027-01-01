@@ -54,8 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(preflight_p)
     preflight_p.add_argument("--json", action="store_true")
 
-    bootstrap_p = sub.add_parser("bootstrap", help="establish the first primary (rerun to finish an interrupted bootstrap)")
+    bootstrap_p = sub.add_parser(
+        "bootstrap",
+        help="establish this node's initial role (rerun --primary to finish an interrupted bootstrap)",
+    )
     _add_common(bootstrap_p)
+    target = bootstrap_p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--primary", action="store_true", help="write DNS records and become the first PRIMARY")
+    target.add_argument("--standby", action="store_true", help="validate this site and become STANDBY")
 
     takeover_p = sub.add_parser("takeover", help="coordinated transfer to this node")
     _add_common(takeover_p)
@@ -150,7 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if guard.ok else 1
 
         if args.command == "bootstrap":
-            return _print_result(engine.bootstrap(), False)
+            return _print_result(engine.bootstrap("primary" if args.primary else "standby"), False)
 
         if args.command == "takeover":
             return _print_result(

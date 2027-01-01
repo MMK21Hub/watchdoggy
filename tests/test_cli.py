@@ -107,6 +107,28 @@ def test_cli_missing_config_is_usage_error(tmp_path):
     assert "configuration error" in result.stderr
 
 
+def test_cli_bootstrap_requires_explicit_target(tmp_path):
+    # Bare bootstrap must never default to a role; argparse rejects it.
+    result = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "bootstrap"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "--primary" in result.stderr and "--standby" in result.stderr
+
+    both = subprocess.run(
+        [sys.executable, "-m", "watchdoggy", "bootstrap", "--primary", "--standby"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert both.returncode == 2
+
+
 def test_cli_help_lists_commands():
     result = subprocess.run(
         [sys.executable, "-m", "watchdoggy", "--help"],

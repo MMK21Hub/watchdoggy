@@ -63,6 +63,9 @@ class ActionResult:
 # Transition reason recorded for bootstraps. The abort path keys off this
 # prefix to return to UNINITIALISED rather than STANDBY.
 BOOTSTRAP_REASON = "manual:bootstrap"
+# Recorded when an operator designates this node STANDBY without touching DNS.
+BOOTSTRAP_STANDBY_REASON = "manual:bootstrap:standby"
+BOOTSTRAP_TARGETS = ("primary", "standby")
 
 
 class Engine:
@@ -639,7 +642,15 @@ class Engine:
         return self._converge_transfer(forced=False)
 
     # -- manual operations --------------------------------------------
-    def bootstrap(self) -> ActionResult:
+    def bootstrap(self, target: str) -> ActionResult:
+        """Establish this node's initial role.
+
+        ``target`` is ``"primary"`` (write the managed DNS records and become
+        PRIMARY) or ``"standby"`` (validate the site is ready and become
+        STANDBY). Either may be run first; neither contacts the peer.
+        """
+        if target not in BOOTSTRAP_TARGETS:
+            return ActionResult(False, f"unknown bootstrap target {target!r}; use primary or standby")
         state = self.state
         if state.role == Role.TAKING_OVER:
             # A previous bootstrap stopped mid-transfer (e.g. Cloudflare rejected
@@ -657,6 +668,8 @@ class Engine:
             return ActionResult(False, f"bootstrap blocked: {guard.reason}")
         observation = guard.require_observation()
         self._record_observation(observation)
+        if target == "standby":
+            return self._bootstrap_standby()
         return self._begin_takeover(
             ipv4=observation.ipv4,
             ipv6=observation.ipv6,
@@ -664,6 +677,12 @@ class Engine:
             forced=False,
             resolved=guard.resolved,
         )
+
+    def _bootstrap_standby(self) -> ActionResult:
+        self._set_role(Role.STANDBY, reason=BOOTSTRAP_STANDBY_REASON, transition=TransferProgress())
+        self.monitor.reset_window()
+        self.log.warning("bootstrap_complete", target="standby", role=str(self.role))
+        return ActionResult(True, "bootstrap complete: node is STANDBY", {"role": str(self.role)})
 
     def _resume_bootstrap(self, state: StoredState) -> ActionResult:
         """Finish a bootstrap left in ``TAKING_OVER`` by an earlier attempt."""

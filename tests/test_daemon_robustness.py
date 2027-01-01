@@ -12,7 +12,7 @@ from .harness import build_node
 
 def test_daemon_tick_survives_probe_exceptions(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
 
     def boom(*_a, **_k):
         raise RuntimeError("probe exploded")
@@ -25,7 +25,7 @@ def test_daemon_tick_survives_probe_exceptions(tmp_path):
 
 def test_daemon_resets_window_after_storage_recovery(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("to-standby")
     node.store._enter_degraded("simulated disk full")
     assert node.store.degraded
@@ -85,7 +85,7 @@ def test_preflight_debug_logs_each_stage(tmp_path):
 
 def test_engine_status_reports_role_and_evidence(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     status = node.engine.status()
     assert status["role"] == str(Role.PRIMARY)
     assert status["ip"]["ipv4"] == node.echo.addresses["echo1.test/v4"]
@@ -96,7 +96,7 @@ def test_engine_status_reports_role_and_evidence(tmp_path):
 
 def test_check_snapshot_persists_for_status(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro", failure_window=30, interval=10)
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     node.engine.serve_demote("t")
     node.engine.monitor_cycle()
     assert node.engine.status()["last_checks"] is not None
@@ -111,7 +111,7 @@ def test_check_snapshot_persists_for_status(tmp_path):
 
 def test_malformed_peer_heartbeat_ignored(tmp_path):
     node = build_node(tmp_path, node_id="surrey", peer_id="lboro")
-    node.engine.bootstrap()
+    node.engine.bootstrap("primary")
     # A heartbeat from the wrong node must be ignored, not crash.
     from .harness import peer_heartbeat
 
