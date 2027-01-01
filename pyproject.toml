@@ -1,6 +1,6 @@
 [project]
 name = "watchdoggy"
-version = "0.2.0"
+version = "0.3.0"
 description = "Homelab infra watchdog with automatic Cloudflare DNS failover"
 readme = "README.md"
 authors = [{ name = "Mish", email = "mish@slevel.xyz" }]
