@@ -45,6 +45,23 @@ Watchdoggy can be deployed using Docker Compose, or as a systemd service.
 For full details on how to do this, (AI-written) documentation is available in
 [DESCRIPTION.md](DESCRIPTION.md#configure).
 
+## Contributing
+
+### Publishing a new version
+
+Use `bump.sh`! Commands do what they say on the tin.
+
+```bash
+# increment minor version, e.g. 0.2.1 => 0.3.0
+./scripts/bump.sh minor
+# commit it (either on main or on a branch)
+./scripts/bump.sh commit
+# tag and push to GitHub, which triggers Docker image publish
+./scripts/bump.sh tag --push
+```
+
+And then commit
+
 ## Credits
 
 Designed and specified by Mish and coded mostly by DeepSeek v4.1 and Kimi K3.1 Pro, using Command Code and Vercel's [fx](https://github.com/vercel-labs/fx).
