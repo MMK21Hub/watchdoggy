@@ -114,7 +114,7 @@ cmd_bump() {
     if [[ "$(working_version)" != "$next" ]]; then
         die "uv lock did not update $LOCK_FILE to $next"
     fi
-    echo "$current -> $next"
+    echo "Bumped $current -> $next"
 }
 
 # Stage only the version line of a file, leaving any other uncommitted edits
