@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Manage the project version in src/watchdoggy/__init__.py and pyproject.toml.
+# Manage the project version in src/watchdoggy/__init__.py, pyproject.toml and uv.lock.
 #
 # Usage:
-#   scripts/bump.sh major|minor|patch|X.Y.Z   edit the version in both files
+#   scripts/bump.sh major|minor|patch|X.Y.Z   edit the version, then regenerate uv.lock
 #   scripts/bump.sh commit                    commit the pending version bump
 #   scripts/bump.sh tag [--push]             tag HEAD as vX.Y.Z, optionally pushing it
 set -euo pipefail
@@ -11,6 +11,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 INIT_FILE="src/watchdoggy/__init__.py"
 PYPROJECT_FILE="pyproject.toml"
+LOCK_FILE="uv.lock"
 TAG_PREFIX="v"
 
 usage() {
@@ -25,32 +26,57 @@ die() {
     exit 1
 }
 
-# Print the version declared in a file on stdin, or nothing.
+# Print the version declared on stdin, or nothing.
 init_version() {
     sed -n 's/^__version__ = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"$/\1/p'
 }
 
 pyproject_version() {
-    sed -n '0,/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"$/s//\1/p' | head -n 1
+    sed -n -E '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/s//&/p' | sed -E 's/^version = "(.*)"$/\1/'
 }
 
-# Rewrite the version line in a file on stdin.
-set_init_version() {
-    sed -E "s/^(__version__ = \")${1//./\\.}(\")$/\1${2//./\\.}\2/"
+# The project's own package entry in uv.lock, on stdin.
+lock_version() {
+    awk -v name="$(project_name)" '
+        /^\[\[package\]\]/ { ours = 0 }
+        $0 == "name = \"" name "\"" { ours = 1 }
+        ours && /^version = "[0-9]+\.[0-9]+\.[0-9]+"$/ { print; exit }
+    ' | sed -E 's/^version = "(.*)"$/\1/'
 }
 
-set_pyproject_version() {
-    sed -E "0,/^version = \"${1//./\\.}\"$/s//version = \"${2//./\\.}\"/"
+project_name() {
+    sed -n '0,/^name = "\(.*\)"/s//\1/p' "$PYPROJECT_FILE" | head -n 1
 }
 
-# The version in the working tree, after checking both files agree.
+# Replace the old version with the new one in a file on stdin.
+set_version() {
+    local old="${1//./\\.}" new="${2//./\\.}"
+    case "$3" in
+        "$INIT_FILE") sed -E "s/^(__version__ = \")$old(\")$/\1$new\2/" ;;
+        "$PYPROJECT_FILE") sed -E "0,/^version = \"$old\"$/s//version = \"$new\"/" ;;
+    esac
+}
+
+# Rewrite a file in place.
+rewrite() {
+    local file="$1" old="$2" new="$3"
+    set_version "$old" "$new" "$file" <"$file" >"$file.tmp" && mv "$file.tmp" "$file" || {
+        rm -f "$file.tmp"
+        die "could not find version $old in $file"
+    }
+}
+
+# The version in the working tree, after checking every file agrees.
 working_version() {
-    local init pyproject
+    local init pyproject lock
     init="$(init_version <"$INIT_FILE")"
     pyproject="$(pyproject_version <"$PYPROJECT_FILE")"
+    lock="$(lock_version <"$LOCK_FILE")"
     [[ -n "$init" ]] || die "could not find __version__ in $INIT_FILE"
     [[ -n "$pyproject" ]] || die "could not find version in $PYPROJECT_FILE"
+    [[ -n "$lock" ]] || die "could not find the $(project_name) package version in $LOCK_FILE"
     [[ "$init" == "$pyproject" ]] || die "$INIT_FILE says $init but $PYPROJECT_FILE says $pyproject"
+    [[ "$init" == "$lock" ]] || die "$INIT_FILE says $init but $LOCK_FILE says $lock (run: uv lock)"
     echo "$init"
 }
 
@@ -81,24 +107,23 @@ cmd_bump() {
         die "version is already $current"
     fi
 
-    set_init_version "$current" "$next" <"$INIT_FILE" >"$INIT_FILE.tmp" && mv "$INIT_FILE.tmp" "$INIT_FILE"
-    set_pyproject_version "$current" "$next" <"$PYPROJECT_FILE" >"$PYPROJECT_FILE.tmp" && mv "$PYPROJECT_FILE.tmp" "$PYPROJECT_FILE"
+    rewrite "$INIT_FILE" "$current" "$next"
+    rewrite "$PYPROJECT_FILE" "$current" "$next"
+    uv lock
 
+    if [[ "$(working_version)" != "$next" ]]; then
+        die "uv lock did not update $LOCK_FILE to $next"
+    fi
     echo "$current -> $next"
 }
 
-# Stage only the version line of a file, leaving any other uncommitted edits in
-# the working tree. Stages HEAD's content with the version replaced.
+# Stage only the version line of a file, leaving any other uncommitted edits
+# in the working tree. Stages HEAD's content with the version replaced.
 stage_version() {
-    local file="$1" old="$2" new="$3" mode content
+    local file="$1" old="$2" new="$3" mode blob
     mode="$(git ls-files --format='%(objectmode)' -- "$file")"
     [[ -n "$mode" ]] || die "$file is not tracked"
-    if [[ "$file" == "$INIT_FILE" ]]; then
-        content="$(git show "HEAD:$file" | set_init_version "$old" "$new")"
-    else
-        content="$(git show "HEAD:$file" | set_pyproject_version "$old" "$new")"
-    fi
-    blob="$(printf '%s\n' "$content" | git hash-object -w --stdin)"
+    blob="$(git show "HEAD:$file" | set_version "$old" "$new" "$file" | git hash-object -w --stdin)"
     git update-index --cacheinfo "$mode,$blob,$file"
 }
 
@@ -116,6 +141,8 @@ cmd_commit() {
 
     stage_version "$INIT_FILE" "$committed" "$version"
     stage_version "$PYPROJECT_FILE" "$committed" "$version"
+    # uv.lock is generated by uv, so it is staged whole.
+    git add "$LOCK_FILE"
     git diff --cached --quiet && die "nothing to commit for version $version"
 
     git commit -m "chore: bump version to $version"
